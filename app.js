@@ -248,7 +248,6 @@
         '<button type="button" class="stat" data-act="day" data-d="' + todayStr + '" style="background:#CFEBD9"><strong>' + cToday + '</strong><span style="color:#24503A">Today</span></button>' +
         '<button type="button" class="stat" data-act="listWeek" style="background:#DDD9F7"><strong>' + cWeek + '</strong><span style="color:#3B3760">This week</span></button>' +
         '<button type="button" class="stat" data-act="listOverdue" style="background:#FFC8BD"><strong>' + cOver + '</strong><span style="color:#6B2A1F">Overdue</span></button></div>' +
-      (seedLoaded() ? '' : '<div style="margin-top:14px">' + seedBox() + '</div>') +
       '<div class="sec-head"><h2>' + esc(title) + '</h2>' + (S.sel !== todayStr ? '<button type="button" class="mini" data-act="day" data-d="' + todayStr + '" style="background:#fff;height:36px">Back to today</button>' : '<span class="muted" style="font-size:13px;font-weight:600">' + openCount + ' reminder' + (openCount === 1 ? '' : 's') + '</span>') + '</div>' +
       '<div class="list">' + (list.length ? list.map(function (r) { return card(r, false); }).join('') : '<div class="empty">No reminders for this day.<br>Tap <strong>+</strong> to add one.</div>') + '</div>' +
       nav('home') + '</main>';
@@ -360,34 +359,22 @@
   }
 
   function seedLoaded() { return !!localStorage.getItem(K_SEED); }
-  function seedBox() {
-    return '<div class="setting" style="background:#FBE9A9"><h3>Add WhatsApp tasks</h3>' +
-      '<p style="color:#4A3F12">All the meetings and tasks from the "Reminder @ Vairagya" WhatsApp group. Enter the 10-letter code once to add them to this phone.</p>' +
-      '<form id="seedForm" class="form" style="margin-top:0;gap:8px;flex:0 0 auto" novalidate>' +
-        '<input id="seedCode" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="14" placeholder="XXXXX-XXXXX" aria-label="Code" style="letter-spacing:.1em;text-transform:uppercase;font-weight:700">' +
-        '<button type="submit" class="btn small">Add tasks</button>' +
-        '<p id="seedMsg" role="status" style="font-size:13px;color:#6B2A1F;margin:0"></p></form></div>';
-  }
   function b64u8(s) { var bin = atob(s), u = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
-  function loadSeed(form) {
-    var inp = document.getElementById('seedCode'), msg = document.getElementById('seedMsg'), btn = form.querySelector('button');
-    var code = String(inp.value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (code.length !== 10) { msg.textContent = 'The code has 10 letters and numbers.'; inp.focus(); return; }
-    if (!window.crypto || !crypto.subtle) { msg.textContent = 'Open the app from reminder.vairagyaevents.com (https) to do this.'; return; }
-    btn.disabled = true; msg.textContent = 'Unlocking…';
+  var seedBusy = false;
+  function autoSeed(pin) {
+    if (seedLoaded() || seedBusy || !window.crypto || !crypto.subtle) return;
+    seedBusy = true;
     fetch('wa-history.json', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('net'); return r.json(); }).then(function (f) {
-      return crypto.subtle.importKey('raw', new TextEncoder().encode(code), 'PBKDF2', false, ['deriveKey']).then(function (k) {
+      return crypto.subtle.importKey('raw', new TextEncoder().encode('vairagya-wa:' + pin), 'PBKDF2', false, ['deriveKey']).then(function (k) {
         return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64u8(f.salt), iterations: f.iter, hash: 'SHA-256' }, k, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
       }).then(function (key) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64u8(f.iv) }, key, b64u8(f.ct)); });
     }).then(function (buf) {
       var list = JSON.parse(new TextDecoder().decode(buf)), added = 0;
       list.forEach(function (r) { if (r && r.id && r.title && !byId(r.id)) { data.push(r); added++; } });
-      save(); localStorage.setItem(K_SEED, String(Date.now()));
-      render(); toast('Added ' + added + ' tasks from WhatsApp.');
-    }).catch(function (err) {
-      btn.disabled = false;
-      msg.textContent = err && err.name === 'OperationError' ? 'That code is not right. Check it and try again.' : 'Could not load. Check the internet and try again.';
-    });
+      save(); localStorage.setItem(K_SEED, String(Date.now())); seedBusy = false;
+      if (S.screen === 'home' || S.screen === 'list' || S.screen === 'settings') render();
+      if (added) toast('Added ' + added + ' tasks from the WhatsApp group.');
+    }).catch(function () { seedBusy = false; });
   }
 
   function vSettings() {
@@ -400,7 +387,7 @@
           (ns.key === 'off' ? '<button type="button" class="btn small" data-act="allowNotif">Turn on notifications</button>' : '') +
           (ns.key === 'on' ? '<button type="button" class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414" data-act="testNotif">Send a test notification</button>' : '') +
           '<p style="font-size:13px">Alerts come while the app is open or running in the background. For a guaranteed alert even when the phone is locked, also tap <strong>Phone calendar</strong> on a reminder.</p></div>' +
-        (seedLoaded() ? '<div class="setting"><h3>WhatsApp tasks</h3><p>Added from the "Reminder @ Vairagya" group on ' + esc(fmtShort(new Date(+localStorage.getItem(K_SEED)))) + '.</p></div>' : seedBox()) +
+        (seedLoaded() ? '<div class="setting"><h3>WhatsApp tasks</h3><p>Added from the "Reminder @ Vairagya" group on ' + esc(fmtShort(new Date(+localStorage.getItem(K_SEED)))) + '.</p></div>' : '') +
         '<div class="setting"><h3>Backup</h3><p>Your reminders are saved only on this phone. Download a backup now and then, so you can restore them on a new phone.</p>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn small" data-act="export">Download backup</button>' +
           '<label class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414;cursor:pointer">Restore backup<input type="file" id="importFile" accept="application/json,.json" class="sr"></label></div></div>' +
@@ -411,9 +398,7 @@
 
   var VIEWS = { install: vInstall, pin: vPin, notify: vNotify, home: vHome, list: vList, form: vForm, detail: vDetail, settings: vSettings };
   function render() {
-    var sc = document.getElementById('seedCode'), keep = sc ? sc.value : '';
-    app.innerHTML = VIEWS[S.screen]();
-    if (keep && (sc = document.getElementById('seedCode'))) sc.value = keep; if (S.screen === 'pin' && pinTimer == null) startPinTimer(); }
+    app.innerHTML = VIEWS[S.screen](); if (S.screen === 'pin' && pinTimer == null) startPinTimer(); }
 
   // ---------- calendar & share ----------
   function icsEsc(s) { return String(s || '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n'); }
@@ -517,6 +502,7 @@
       if (ok) {
         dots.classList.add('ok'); fails = 0;
         sessionStorage.setItem(S_UNLOCK, '1');
+        autoSeed(S.pin);
         setTimeout(function () { S.pin = ''; afterUnlock(); }, 300);
       } else {
         fails++; dots.classList.add('bad');
@@ -606,7 +592,6 @@
   });
 
   app.addEventListener('submit', function (e) {
-    if (e.target.id === 'seedForm') { e.preventDefault(); loadSeed(e.target); return; }
     if (e.target.id !== 'rform') return;
     e.preventDefault();
     var f = e.target.elements, err = document.getElementById('formErr');
