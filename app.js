@@ -3,7 +3,7 @@
   'use strict';
 
   // ---------- config ----------
-  var PIN = '1223';
+  var PIN_HASH = '6377879c21b5ea19e926dae372d526f53d743b06fed64fe417dcf316d64ab80f';
   var K_DATA = 'vr_reminders_v1';
   var K_SKIP = 'vr_skip_install';
   var K_ASKED = 'vr_notif_asked';
@@ -467,7 +467,17 @@
     render();
     if (S.pin.length === 4) {
       var dots = document.getElementById('dots');
-      if (S.pin === PIN) {
+      sha256('vairagya-rem:' + S.pin).then(function (hx) { pinResult(dots, hx === PIN_HASH); });
+    }
+  }
+  function sha256(txt) {
+    return crypto.subtle.digest('SHA-256', new TextEncoder().encode(txt)).then(function (b) {
+      return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+    });
+  }
+  function pinResult(dots, ok) {
+    {
+      if (ok) {
         dots.classList.add('ok'); fails = 0;
         sessionStorage.setItem(S_UNLOCK, '1');
         setTimeout(function () { S.pin = ''; afterUnlock(); }, 300);
