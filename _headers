@@ -1,0 +1,6 @@
+/sw.js
+  Cache-Control: no-cache
+/*
+  X-Robots-Tag: noindex, nofollow
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: same-origin
