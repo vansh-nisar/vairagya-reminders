@@ -1,5 +1,5 @@
-/* Vairagya Reminders service worker: offline app shell + notification clicks */
-const CACHE = 'vr-shell-v5';
+/* Vairagya Reminders service worker: offline app shell, server push alerts, notification clicks */
+const CACHE = 'vr-shell-v6';
 const SHELL = [
   '/', '/index.html', '/styles.css', '/app.js', '/manifest.webmanifest',
   '/icons/logo-body.png', '/icons/logo-matra.png', '/icons/icon-192.png', '/icons/icon-512.png',
@@ -28,9 +28,16 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   if (url.origin === location.origin) {
-    e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => {
-      const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); return res;
-    })));
+    if (/\.(png|svg|webmanifest)$/.test(url.pathname)) {
+      e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => {
+        const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); return res;
+      })));
+    } else {
+      e.respondWith(fetch(req).then((res) => {
+        if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
+        return res;
+      }).catch(() => caches.match(req)));
+    }
     return;
   }
   if (url.hostname.endsWith('fonts.googleapis.com') || url.hostname.endsWith('fonts.gstatic.com')) {
@@ -50,5 +57,22 @@ self.addEventListener('notificationclick', (e) => {
       if ('focus' in c) { c.postMessage({ type: 'open', id: id }); return c.focus(); }
     }
     return self.clients.openWindow(target);
+  }));
+});
+
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch (x) { d = { title: 'Vairagya Reminders', body: e.data ? e.data.text() : '' }; }
+  const title = d.title || 'Vairagya Reminders';
+  e.waitUntil(self.registration.showNotification(title, {
+    body: d.body || '',
+    tag: d.tag || 'vr',
+    renotify: true,
+    requireInteraction: d.kind !== 'test',
+    icon: '/icons/icon-192.png',
+    badge: '/icons/badge-96.png',
+    vibrate: [250, 120, 250],
+    timestamp: Date.now(),
+    data: { id: d.id || '' }
   }));
 });

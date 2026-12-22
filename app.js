@@ -1,4 +1,4 @@
-/* Vairagya Reminders: single-device reminder app (no database; data stays on this phone) */
+/* Vairagya Reminders: reminders shared through the Vairagya server; push alerts 15, 10, 5 and 1 min before */
 (function () {
   'use strict';
 
@@ -12,13 +12,19 @@
   var S_UNLOCK = 'vr_unlocked';
   var S_HIDDEN = 'vr_hidden_at';
   var RELOCK_MS = 5 * 60 * 1000;
+  // ---------- server (Supabase function) ----------
+  var API = '';  // set after server setup, e.g. https://<project>.supabase.co/functions/v1/vr-api
+  var VAPID_PUBLIC = '';  // the server sends its push key at login
+  var OFFSETS = [15, 10, 5, 1];
+  var K_TOKEN = 'vr_token', K_DIRTY = 'vr_dirty', K_DEL = 'vr_deleted', K_CURSOR = 'vr_cursor', K_SYNCAT = 'vr_synced_at';
+  var K_PUSHEP = 'vr_push_endpoint', K_PUSHAT = 'vr_push_at', K_LSENT = 'vr_local_sent', K_MIG = 'vr_migrated_v6', S_PIN = 'vr_pin_tmp', K_VAPID = 'vr_vapid';
   var TYPES = {
     'Site visit': { bg: '#FAD3DE', fg: '#6B2A3D' },
     'Meeting': { bg: '#DDD9F7', fg: '#3B3760' },
     'Call': { bg: '#FBE9A9', fg: '#5A4A14' },
     'Event': { bg: '#CFEBD9', fg: '#24503A' }
   };
-  var REMINDS = [[0, 'At time'], [15, '15 min before'], [30, '30 min before'], [60, '1 hour before'], [1440, '1 day before']];
+  var REMINDS = [[0, 'None'], [30, '30 min before'], [60, '1 hour before'], [1440, '1 day before']];
   var DAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
   var DAYNAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -100,6 +106,11 @@
   function load() { try { data = JSON.parse(localStorage.getItem(K_DATA) || '[]'); if (!Array.isArray(data)) data = []; } catch (e) { data = []; } }
   function save() { try { localStorage.setItem(K_DATA, JSON.stringify(data)); } catch (e) { toast('Could not save on this phone. Storage may be full.'); } }
   function byId(id) { for (var i = 0; i < data.length; i++) if (data[i].id === id) return data[i]; return null; }
+  function jget(k, d) { try { var v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? d : v; } catch (e) { return d; } }
+  function jset(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  function touch(r, keepTime) { if (!keepTime) r.updatedAt = Date.now(); else r.updatedAt = r.updatedAt || keepTime; var d = jget(K_DIRTY, {}); d[r.id] = 1; jset(K_DIRTY, d); }
+  function tomb(id) { var t = jget(K_DEL, {}); t[id] = Date.now(); jset(K_DEL, t); var d = jget(K_DIRTY, {}); delete d[id]; jset(K_DIRTY, d); }
+  function persist() { save(); syncSoon(); }
 
   // ---------- app state ----------
   var app = document.getElementById('app');
@@ -283,14 +294,15 @@
 
   function vForm() {
     var r = S.edit ? byId(S.edit) : null;
-    var f = r || { title: '', client: '', phone: '', location: '', date: S.sel || ymd(new Date()), time: '', type: 'Site visit', remind: 30, notes: '' };
+    var f = r || { title: '', client: '', phone: '', location: '', date: S.sel || ymd(new Date()), time: '', type: 'Site visit', remind: 0, notes: '' };
+    var remV = REMINDS.some(function (x) { return x[0] === f.remind; }) ? f.remind : 0;
     if (!r && !f.time) { var n = new Date(); n.setMinutes(0); n.setHours(n.getHours() + 1); f.time = pad(n.getHours()) + ':00'; }
     var types = Object.keys(TYPES).map(function (k) {
       var on = f.type === k;
       return '<button type="button" class="chip" data-act="chip" data-group="type" data-v="' + k + '" aria-pressed="' + on + '" style="background:' + (on ? TYPES[k].bg : '#fff') + '" data-bg="' + TYPES[k].bg + '">' + k + '</button>';
     }).join('');
     var rem = REMINDS.map(function (x) {
-      return '<button type="button" class="chip dark" data-act="chip" data-group="remind" data-v="' + x[0] + '" aria-pressed="' + (f.remind === x[0]) + '">' + x[1] + '</button>';
+      return '<button type="button" class="chip dark" data-act="chip" data-group="remind" data-v="' + x[0] + '" aria-pressed="' + (remV === x[0]) + '">' + x[1] + '</button>';
     }).join('');
     return '<main class="screen">' +
       '<div class="top"><button type="button" class="icon-btn" data-act="' + (r ? 'open' : 'home') + '" data-id="' + (r ? esc(r.id) : '') + '" aria-label="Back">' + I.back + '</button><strong style="font-size:15px">' + (r ? 'Edit reminder' : 'New reminder') + '</strong><span style="width:44px"></span></div>' +
@@ -303,7 +315,7 @@
           '<div id="locPrev">' + mapCard(f.location, 140) + '</div></div>' +
         '<div class="grid2"><label>Date *<input name="date" type="date" required value="' + esc(f.date) + '"></label><label>Time *<input name="time" type="time" required value="' + esc(f.time) + '"></label></div>' +
         '<fieldset><legend>Type</legend><div class="chips">' + types + '</div><input type="hidden" name="type" value="' + esc(f.type) + '"></fieldset>' +
-        '<fieldset><legend>Remind me</legend><div class="chips">' + rem + '</div><input type="hidden" name="remind" value="' + f.remind + '"></fieldset>' +
+        '<fieldset><legend>Alerts</legend><p class="muted" style="font-size:13.5px;margin:0 0 10px">' + I.bell + ' Every reminder alerts <strong>15, 10, 5 and 1 min</strong> before. Add one extra early alert:</p><div class="chips">' + rem + '</div><input type="hidden" name="remind" value="' + remV + '"></fieldset>' +
         '<label>Notes<textarea name="notes" maxlength="1000" placeholder="Anything to remember">' + esc(f.notes) + '</textarea></label>' +
         '<p class="err" id="formErr" role="alert"></p>' +
         '<div class="bottom"><div class="inner"><button type="submit" class="btn">' + I.check + ' Save reminder</button></div></div>' +
@@ -323,7 +335,7 @@
     var t = fmtTime(r.time), ty = TYPES[r.type] || TYPES.Event, a = alertAt(r);
     var pill = r.done ? I.check + ' Completed' :
       (r.snoozeUntil && r.snoozeUntil > Date.now() ? I.snooze + ' Snoozed until ' + fmtClock(r.snoozeUntil)
-        : I.bell + ' Reminds at ' + fmtClock(a) + ' · ' + remindLabel(r.remind));
+        : I.bell + ' Alerts 15, 10, 5 & 1 min before' + (r.remind > 15 ? ' + ' + remindLabel(r.remind) : ''));
     var rows = '';
     if (r.client || r.phone) rows += '<div class="info"><div style="flex:1;min-width:0"><span class="lbl">CLIENT</span><span class="val">' + esc(r.client || r.phone) + '</span>' + (r.client && r.phone ? '<span class="muted" style="font-size:13px">' + esc(r.phone) + '</span>' : '') + '</div>' +
       (r.phone ? '<a class="icon-btn" style="background:#CFEBD9;color:#0A3D2A" href="' + esc(telHref(r.phone)) + '" aria-label="Call client">' + I.phone + '</a>' : '') + '</div>';
@@ -370,28 +382,63 @@
       }).then(function (key) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64u8(f.iv) }, key, b64u8(f.ct)); });
     }).then(function (buf) {
       var list = JSON.parse(new TextDecoder().decode(buf)), added = 0;
-      list.forEach(function (r) { if (r && r.id && r.title && !byId(r.id)) { data.push(r); added++; } });
-      save(); localStorage.setItem(K_SEED, String(Date.now())); seedBusy = false;
+      list.forEach(function (r) { if (r && r.id && r.title && !byId(r.id)) { data.push(r); touch(r, 1); added++; } });
+      persist(); localStorage.setItem(K_SEED, String(Date.now())); seedBusy = false;
       if (S.screen === 'home' || S.screen === 'list' || S.screen === 'settings') render();
       if (added) toast('Added ' + added + ' tasks from the WhatsApp group.');
     }).catch(function () { seedBusy = false; });
   }
 
+  function ago(ms) { var s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 60 ? s + ' sec ago' : s < 3600 ? Math.round(s / 60) + ' min ago' : fmtClock(ms) + ', ' + fmtShort(new Date(ms)); }
+  function row(label, ok, text, btn) {
+    var dot = ok === true ? '#1E8E4E' : ok === false ? '#D9261C' : '#C9A227';
+    return '<div style="display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid #EFE7D8">' +
+      '<span aria-hidden="true" style="flex:none;width:10px;height:10px;border-radius:99px;margin-top:6px;background:' + dot + '"></span>' +
+      '<div style="flex:1;min-width:0"><strong style="display:block;font-size:14.5px">' + esc(label) + '</strong><span style="display:block;font-size:13.5px;color:#4A4A4A;line-height:1.45">' + text + '</span>' + (btn || '') + '</div></div>';
+  }
   function vSettings() {
-    var ns = notifStatus();
+    var ns = notifStatus(), tok = !!localStorage.getItem(K_TOKEN), reg = !!localStorage.getItem(K_PUSHEP) && ns.key === 'on';
+    var permRow = row('Notification permission', ns.key === 'on' ? true : ns.key === 'off' ? null : false,
+      ns.key === 'on' ? 'Allowed on this phone.' : esc(ns.text),
+      ns.key === 'off' ? '<button type="button" class="btn small" style="margin-top:8px" data-act="allowNotif">Turn on notifications</button>' : '');
+    var tickAge = srv && srv.last_tick ? (Date.now() - new Date(srv.last_tick).getTime()) : null;
+    var srvRow = !API ? row('Server', false, 'Not set up yet. Reminders stay on this phone until the server is connected.') :
+      !tok ? row('Server', false, esc(lastSyncErr || 'Not connected. Lock and unlock with your PIN to connect.'), '<button type="button" class="btn small" style="margin-top:8px" data-act="lock">' + I.lock + ' Unlock again</button>') :
+      srvErr ? row('Server', false, 'Not reachable: ' + esc(srvErr)) :
+      srv ? row('Server', tickAge == null ? null : tickAge < 180000, tickAge == null ? 'Connected. Waiting for the first alert check.' : (tickAge < 180000 ? 'Working. Checked for due reminders ' + ago(new Date(srv.last_tick).getTime()) + '.' : 'Connected, but the alert timer last ran ' + ago(new Date(srv.last_tick).getTime()) + '. Alerts may not go out.')) :
+      row('Server', null, 'Checking…');
+    var regRow = !API ? '' : row('This phone gets alerts', reg ? true : false,
+      reg ? 'Registered. Alerts arrive even when the app is closed and the phone is locked.' :
+        (!pushSupported() ? (isIOS() && !standalone() ? 'Open the app from your Home Screen (iPhone needs iOS 16.4 or newer).' : 'This browser cannot receive server alerts.') :
+          ns.key !== 'on' ? 'Allow notifications first.' : esc(pushErr || 'Not registered yet.')),
+      (!reg && pushSupported() && ns.key === 'on' && tok) ? '<button type="button" class="btn small" style="margin-top:8px" data-act="regPush">' + I.bell + ' Register this phone</button>' : '');
+    var schedRow = row('Alert times', true, 'Every reminder: <strong>15, 10, 5 and 1 min before</strong>, plus any extra early alert you pick.');
+    var tests = '<div style="display:flex;flex-direction:column;gap:8px;margin-top:12px">' +
+      '<button type="button" class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414" data-act="testNotif">1. Test on this phone (instant)</button>' +
+      (API ? '<button type="button" class="btn small" data-act="testServer">2. Test from server (instant)</button>' +
+        '<button type="button" class="btn small green" data-act="testServerLater">3. Test in 30 sec — then lock your phone</button>' : '') +
+      '<p id="testMsg" role="status" style="font-size:13.5px;line-height:1.45;margin:2px 0 0;color:#24503A">' + esc(S.testMsg || '') + '</p></div>';
+    var syncAt = +localStorage.getItem(K_SYNCAT) || 0, pend = Object.keys(jget(K_DIRTY, {})).length + Object.keys(jget(K_DEL, {})).length;
+    var syncCard = !API ? '' : '<div class="setting"><h3>Shared reminders</h3><p>Every phone that unlocks with the PIN sees the same reminders. Add or edit on one phone and it updates on the others.</p>' +
+      row('Last synced', lastSyncErr ? false : syncAt ? true : null, lastSyncErr ? esc(lastSyncErr) : syncAt ? ago(syncAt) + (pend ? ' · ' + pend + ' change' + (pend === 1 ? '' : 's') + ' waiting to upload' : ' · all changes saved on the server') : 'Not yet.') +
+      (srv ? row('On the server', true, srv.reminders + ' reminder' + (srv.reminders === 1 ? '' : 's') + ' · ' + srv.upcoming + ' upcoming') : '') +
+      '<button type="button" class="btn small" style="margin-top:10px" data-act="syncNow">Sync now</button></div>';
+    var devs = srv && srv.devices && srv.devices.length ? '<div class="setting"><h3>Phones getting alerts</h3>' + srv.devices.map(function (d) {
+        return row(d.device || 'Phone', d.last_err ? false : true, d.last_err ? 'Last alert failed: ' + esc(d.last_err) : d.last_ok ? 'Last alert delivered ' + esc(ago(new Date(d.last_ok).getTime())) : 'Registered ' + esc(fmtShort(new Date(d.since))));
+      }).join('') + '</div>' : '';
+    var tips = '<p style="font-size:12.5px;color:#5A5A5A;line-height:1.5;margin-top:10px">' + (isIOS() ? 'iPhone: alerts work only from the Home Screen app (iOS 16.4+). Check Settings → Notifications → Reminders.' :
+      'Android: if alerts come late, open phone Settings → Apps → Chrome → Battery → Unrestricted, and keep Chrome notifications on.') + '</p>';
     return '<main class="screen has-nav">' +
       '<div class="top">' + LOGO(44) + '<span></span></div>' +
       '<h1 style="margin-top:18px">Settings</h1>' +
       '<div class="list" style="margin-top:14px">' +
-        '<div class="setting"><h3>Notifications</h3><p>' + esc(ns.text) + '</p>' +
-          (ns.key === 'off' ? '<button type="button" class="btn small" data-act="allowNotif">Turn on notifications</button>' : '') +
-          (ns.key === 'on' ? '<button type="button" class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414" data-act="testNotif">Send a test notification</button>' : '') +
-          '<p style="font-size:13px">Alerts come while the app is open or running in the background. For a guaranteed alert even when the phone is locked, also tap <strong>Phone calendar</strong> on a reminder.</p></div>' +
+        '<div class="setting"><h3>Notifications</h3>' + permRow + srvRow + regRow + schedRow + tests + tips + '</div>' +
+        syncCard + devs +
         (seedLoaded() ? '<div class="setting"><h3>WhatsApp tasks</h3><p>Added from the "Reminder @ Vairagya" group on ' + esc(fmtShort(new Date(+localStorage.getItem(K_SEED)))) + '.</p></div>' : '') +
-        '<div class="setting"><h3>Backup</h3><p>Your reminders are saved only on this phone. Download a backup now and then, so you can restore them on a new phone.</p>' +
+        '<div class="setting"><h3>Backup</h3><p>' + (API ? 'Reminders are saved on the server and on this phone. You can still download a copy.' : 'Your reminders are saved only on this phone. Download a backup now and then.') + '</p>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn small" data-act="export">Download backup</button>' +
           '<label class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414;cursor:pointer">Restore backup<input type="file" id="importFile" accept="application/json,.json" class="sr"></label></div></div>' +
-        '<div class="setting"><h3>App</h3><p>' + (standalone() ? 'Installed on Home Screen.' : 'Running in the browser. Add it to your Home Screen for notifications.') + ' ' + data.length + ' reminder' + (data.length === 1 ? '' : 's') + ' saved.</p>' +
+        '<div class="setting"><h3>App</h3><p>' + (standalone() ? 'Installed on Home Screen.' : 'Running in the browser. Add it to your Home Screen for notifications.') + ' ' + data.length + ' reminder' + (data.length === 1 ? '' : 's') + ' on this phone.</p>' +
           '<button type="button" class="btn small" data-act="lock">' + I.lock + ' Lock now</button></div>' +
       '</div>' + nav('settings') + '</main>';
   }
@@ -446,14 +493,140 @@
       toast(title + ' · ' + body, 'Open', function () { go('detail', { id: r.id }); });
     }
   }
+  // Fallback alerts while the app is open, used only when this phone is not registered for server push.
+  function clearLocalSent(id) { var m = jget(K_LSENT, {}); delete m[id]; jset(K_LSENT, m); }
+  function pushActive() { return !!(API && localStorage.getItem(K_PUSHEP) && 'Notification' in window && Notification.permission === 'granted'); }
   function checkAlerts() {
-    var now = Date.now(), changed = false;
+    if (pushActive()) return;
+    var now = Date.now(), m = jget(K_LSENT, {}), changed = false;
     data.forEach(function (r) {
-      var a = alertAt(r);
-      if (a == null) return;
-      if (now >= a && r.notifiedFor !== a && now - a < 12 * 3600 * 1000) { r.notifiedFor = a; changed = true; showNotification(r); }
+      if (r.done) return;
+      var due = when(r).getTime(), left = (due - now) / 60000, sent = m[r.id] || [];
+      if (sent.due !== due) sent = []; 
+      var offs = OFFSETS.slice(); if (r.remind > 15) offs.unshift(r.remind);
+      var elig = offs.filter(function (o) { return left <= o && left > -2 && sent.indexOf(o) < 0; });
+      if (elig.length) { m[r.id] = sent.concat(elig); m[r.id].due = due; changed = true; showNotification(r); }
+      if (r.snoozeUntil && now >= r.snoozeUntil && now - r.snoozeUntil < 600000 && sent.indexOf('s' + r.snoozeUntil) < 0) { m[r.id] = (m[r.id] || sent).concat('s' + r.snoozeUntil); changed = true; showNotification(r); }
     });
-    if (changed) { save(); if (S.screen === 'home' || S.screen === 'list') render(); }
+    if (changed) jset(K_LSENT, m);
+  }
+
+  // ---------- server sync ----------
+  var syncing = false, syncAgain = false, syncTimer = null, lastSyncErr = '', pushErr = '', srv = null, srvErr = '';
+  function syncSoon(ms) { if (!API) return; clearTimeout(syncTimer); syncTimer = setTimeout(sync, ms == null ? 800 : ms); }
+  function api(path, payload) {
+    return fetch(API + '/' + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}) })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (j) {
+          if (!res.ok) { var e = new Error(j.message || j.error || ('Server error ' + res.status)); e.code = j.error; e.status = res.status; throw e; }
+          return j;
+        });
+      }, function () { var e = new Error('No internet or server not reachable.'); e.code = 'net'; throw e; });
+  }
+  function serverLogin(pin) {
+    if (!API || !pin) return Promise.resolve(false);
+    return api('login', { pin: pin }).then(function (j) {
+      localStorage.setItem(K_TOKEN, j.token); if (j.vapid) localStorage.setItem(K_VAPID, j.vapid); sessionStorage.removeItem(S_PIN); lastSyncErr = '';
+      return true;
+    }).catch(function (e) { lastSyncErr = e.message; return false; });
+  }
+  function migrateOnce() {
+    if (localStorage.getItem(K_MIG)) return;
+    var d = jget(K_DIRTY, {});
+    data.forEach(function (r) { r.updatedAt = r.updatedAt || r.createdAt || 1; d[r.id] = 1; });
+    jset(K_DIRTY, d); save(); localStorage.setItem(K_MIG, '1');
+  }
+  function toChange(r) {
+    var w = when(r);
+    return { id: r.id, data: r, due_at: isNaN(w.getTime()) ? null : w.toISOString(), extra_min: r.remind > 15 ? r.remind : 0,
+      snooze_at: r.snoozeUntil ? new Date(r.snoozeUntil).toISOString() : null, done: !!r.done, deleted: false, updated_ms: r.updatedAt || 1 };
+  }
+  function mergeItems(items) {
+    var changed = false, dirty = jget(K_DIRTY, {}), tombs = jget(K_DEL, {});
+    items.forEach(function (it) {
+      var local = byId(it.id);
+      if (it.deleted) {
+        if (local && !(dirty[it.id] && (local.updatedAt || 0) > it.updated_ms)) { data = data.filter(function (x) { return x.id !== it.id; }); changed = true; }
+        return;
+      }
+      if (tombs[it.id] && tombs[it.id] >= it.updated_ms) return;
+      var r = it.data || {}; r.id = it.id; r.updatedAt = it.updated_ms;
+      if (!r.title || !r.date || !r.time) return;
+      if (!local) { data.push(r); changed = true; }
+      else if ((local.updatedAt || 0) < it.updated_ms) { data[data.indexOf(local)] = r; changed = true; }
+    });
+    return changed;
+  }
+  function sync() {
+    if (!API) return Promise.resolve();
+    var tok = localStorage.getItem(K_TOKEN);
+    if (!tok) {
+      var pin = sessionStorage.getItem(S_PIN);
+      if (!pin) { lastSyncErr = 'Unlock with your PIN to connect to the server.'; return Promise.resolve(); }
+      return serverLogin(pin).then(function (ok) { if (ok) { ensurePush(); return sync(); } });
+    }
+    if (syncing) { syncAgain = true; return Promise.resolve(); }
+    syncing = true; migrateOnce();
+    var dirty = jget(K_DIRTY, {}), tombs = jget(K_DEL, {}), changes = [], sentAt = {};
+    Object.keys(dirty).forEach(function (id) { var r = byId(id); if (r) { changes.push(toChange(r)); sentAt[id] = r.updatedAt; } });
+    Object.keys(tombs).forEach(function (id) { changes.push({ id: id, data: { id: id }, deleted: true, updated_ms: tombs[id] }); });
+    var cur = localStorage.getItem(K_CURSOR), since = cur ? new Date(new Date(cur).getTime() - 120000).toISOString() : null;
+    return api('sync', { token: tok, since: since, changes: changes }).then(function (res) {
+      var d2 = jget(K_DIRTY, {});
+      Object.keys(dirty).forEach(function (id) { var r = byId(id); if (!r || r.updatedAt === sentAt[id]) delete d2[id]; });
+      jset(K_DIRTY, d2);
+      var t2 = jget(K_DEL, {}); Object.keys(tombs).forEach(function (id) { if (t2[id] === tombs[id]) delete t2[id]; }); jset(K_DEL, t2);
+      var changed = mergeItems(res.items || []);
+      if (res.cursor) localStorage.setItem(K_CURSOR, res.cursor);
+      localStorage.setItem(K_SYNCAT, String(Date.now())); lastSyncErr = '';
+      if (changed) { save(); if (['home', 'list', 'detail'].indexOf(S.screen) >= 0) render(); }
+    }).catch(function (e) {
+      lastSyncErr = e.message;
+      if (e.code === 'auth') localStorage.removeItem(K_TOKEN);
+    }).then(function () {
+      syncing = false;
+      if (syncAgain) { syncAgain = false; syncSoon(300); }
+      if (S.screen === 'settings') render();
+    });
+  }
+
+  // ---------- push registration ----------
+  function pushSupported() { return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window; }
+  function vapidKey() { return localStorage.getItem(K_VAPID) || VAPID_PUBLIC; }
+  function keyBytes(b64) { var s = b64.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return b64u8(s); }
+  function sameKey(sub) {
+    try { var k = sub.options && sub.options.applicationServerKey; if (!k) return true; var a = new Uint8Array(k), b = keyBytes(vapidKey()); if (a.length !== b.length) return false; for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; } catch (e) { return true; }
+  }
+  function deviceName() {
+    var ua = navigator.userAgent, os = /iphone|ipad|ipod/i.test(ua) ? 'iPhone' : /android/i.test(ua) ? 'Android' : /mac/i.test(ua) ? 'Mac' : /windows/i.test(ua) ? 'Windows' : 'Device';
+    var br = /edg\//i.test(ua) ? 'Edge' : /samsungbrowser/i.test(ua) ? 'Samsung Internet' : /crios|chrome/i.test(ua) ? 'Chrome' : /firefox|fxios/i.test(ua) ? 'Firefox' : /safari/i.test(ua) ? 'Safari' : 'Browser';
+    return os + ' · ' + br + (standalone() ? ' (app)' : '');
+  }
+  function ensurePush(force) {
+    if (!API || !pushSupported() || Notification.permission !== 'granted') return Promise.resolve(false);
+    var tok = localStorage.getItem(K_TOKEN);
+    if (!tok) return Promise.resolve(false);
+    if (!vapidKey()) return api('status', { token: tok }).then(function (j) { if (j.vapid) { localStorage.setItem(K_VAPID, j.vapid); return ensurePush(force); } return false; }, function (e) { pushErr = e.message; return false; });
+    return navigator.serviceWorker.ready.then(function (reg) {
+      return reg.pushManager.getSubscription().then(function (sub) {
+        if (sub && !sameKey(sub)) return sub.unsubscribe().then(function () { return null; });
+        return sub;
+      }).then(function (sub) { return sub || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(vapidKey()) }); });
+    }).then(function (sub) {
+      var j = sub.toJSON();
+      if (!force && localStorage.getItem(K_PUSHEP) === j.endpoint && Date.now() - (+localStorage.getItem(K_PUSHAT) || 0) < 6 * 3600 * 1000) return true;
+      return api('subscribe', { token: tok, sub: j, device: deviceName() }).then(function () {
+        localStorage.setItem(K_PUSHEP, j.endpoint); localStorage.setItem(K_PUSHAT, String(Date.now())); pushErr = '';
+        return true;
+      });
+    }).catch(function (e) { pushErr = e.message || String(e); if (e.code === 'auth') localStorage.removeItem(K_TOKEN); return false; })
+      .then(function (ok) { if (S.screen === 'settings') render(); return ok; });
+  }
+  function loadStatus() {
+    var tok = localStorage.getItem(K_TOKEN);
+    if (!API || !tok) return;
+    api('status', { token: tok }).then(function (j) { srv = j; srv.fetchedAt = Date.now(); srvErr = ''; if (j.vapid) localStorage.setItem(K_VAPID, j.vapid); }).catch(function (e) { srvErr = e.message; })
+      .then(function () { if (S.screen === 'settings') render(); });
   }
 
   // ---------- flow ----------
@@ -503,6 +676,8 @@
         dots.classList.add('ok'); fails = 0;
         sessionStorage.setItem(S_UNLOCK, '1');
         autoSeed(S.pin);
+        if (API && !localStorage.getItem(K_TOKEN)) sessionStorage.setItem(S_PIN, S.pin);
+        sync().then(function () { ensurePush(); });
         setTimeout(function () { S.pin = ''; afterUnlock(); }, 300);
       } else {
         fails++; dots.classList.add('bad');
@@ -520,11 +695,26 @@
     if (!('Notification' in window)) { toast(notifStatus().text); if (thenGo) afterUnlock(); else render(); return; }
     var p = Notification.requestPermission(function () {});
     var done = function (res) {
-      if (res === 'granted') toast('Notifications are on.');
+      if (res === 'granted') { toast('Notifications are on.'); ensurePush(true); }
       else if (res === 'denied') toast('Notifications are blocked. You can turn them on later in Settings.');
       if (thenGo) { var t = S.id; if (t && byId(t)) go('detail', { id: t }); else go('home'); } else render();
     };
     if (p && p.then) p.then(done); else setTimeout(function () { done(Notification.permission); }, 500);
+  }
+
+  function serverTest(delay) {
+    var tok = localStorage.getItem(K_TOKEN);
+    if (!tok) { S.testMsg = 'Not connected to the server yet. Lock and unlock with your PIN.'; render(); return; }
+    S.testMsg = delay ? 'Asking the server…' : 'Sending…'; render();
+    ensurePush().then(function (ok) {
+      if (!ok) throw new Error(pushErr || 'This phone is not registered for alerts. Allow notifications first.');
+      return api('test', { token: tok, endpoint: localStorage.getItem(K_PUSHEP), delay: delay });
+    }).then(function () {
+      S.testMsg = delay ? 'Done. Now lock your phone. The test alert arrives in about 30 seconds.' : 'Server sent it. It should appear in a few seconds.';
+    }).catch(function (e) {
+      if (e.code === 'not_registered') { localStorage.removeItem(K_PUSHEP); }
+      S.testMsg = 'Failed: ' + e.message;
+    }).then(function () { render(); loadStatus(); });
   }
 
   var A = {
@@ -543,7 +733,7 @@
     listWeek: function () { go('list', { list: 'week' }); },
     listOverdue: function () { go('list', { list: 'overdue' }); },
     listDone: function () { go('list', { list: 'done' }); },
-    settings: function () { go('settings'); },
+    settings: function () { S.testMsg = ''; go('settings'); loadStatus(); sync(); },
     bell: function () { var ns = notifStatus(); if (ns.key === 'on') toast('Notifications are on.'); else go('settings'); },
     lock: lockNow,
     new: function () { go('form', { edit: null }); },
@@ -557,24 +747,32 @@
       el.setAttribute('aria-pressed', 'true'); if (g === 'type') el.style.background = el.dataset.bg;
       form.elements[g].value = el.dataset.v;
     },
-    snooze: function (el) { var r = byId(el.dataset.id); if (!r) return; r.snoozeUntil = Date.now() + 10 * 60000; save(); toast('Snoozed. You\'ll be reminded at ' + fmtClock(r.snoozeUntil) + '.'); render(); },
+    snooze: function (el) { var r = byId(el.dataset.id); if (!r) return; r.snoozeUntil = Date.now() + 10 * 60000; touch(r); persist(); toast('Snoozed. You\'ll be reminded at ' + fmtClock(r.snoozeUntil) + '.'); render(); },
     markdone: function (el) {
-      var r = byId(el.dataset.id); if (!r) return; r.done = true; r.doneAt = Date.now(); save();
-      toast('Marked as done.', 'Undo', function () { r.done = false; r.doneAt = null; save(); render(); }); go('home');
+      var r = byId(el.dataset.id); if (!r) return; r.done = true; r.doneAt = Date.now(); touch(r); persist();
+      toast('Marked as done.', 'Undo', function () { r.done = false; r.doneAt = null; touch(r); persist(); render(); }); go('home');
     },
-    undone: function (el) { var r = byId(el.dataset.id); if (!r) return; r.done = false; r.doneAt = null; r.notifiedFor = null; save(); render(); },
+    undone: function (el) { var r = byId(el.dataset.id); if (!r) return; r.done = false; r.doneAt = null; r.notifiedFor = null; clearLocalSent(r.id); touch(r); persist(); render(); },
     delete: function (el) {
       var r = byId(el.dataset.id); if (!r) return;
       if (!confirm('Delete "' + r.title + '"? This cannot be undone.')) return;
-      data = data.filter(function (x) { return x.id !== r.id; }); save(); toast('Reminder deleted.'); go('home');
+      data = data.filter(function (x) { return x.id !== r.id; }); tomb(r.id); persist(); toast('Reminder deleted.'); go('home');
     },
     clearDone: function () {
       var n = data.filter(function (r) { return r.done; }).length;
       if (!n || !confirm('Clear ' + n + ' completed reminder' + (n === 1 ? '' : 's') + '?')) return;
-      data = data.filter(function (r) { return !r.done; }); save(); render();
+      data.forEach(function (r) { if (r.done) tomb(r.id); }); data = data.filter(function (r) { return !r.done; }); persist(); render();
     },
     ics: function (el) { var r = byId(el.dataset.id); if (!r) return; download((r.title.replace(/[^\w\- ]+/g, '').trim() || 'reminder') + '.ics', buildIcs(r), 'text/calendar'); },
-    testNotif: function () { showNotification({ id: 'test', title: 'Test reminder', date: ymd(new Date()), time: pad(new Date().getHours()) + ':' + pad(new Date().getMinutes()), client: 'Vairagya Events', location: '' }); },
+    testNotif: function () {
+      if (!('Notification' in window) || Notification.permission !== 'granted') { S.testMsg = 'Allow notifications first.'; render(); return; }
+      showNotification({ id: 'test', title: 'Test reminder', date: ymd(new Date()), time: pad(new Date().getHours()) + ':' + pad(new Date().getMinutes()), client: 'Vairagya Events', location: '' });
+      S.testMsg = 'Sent a test from this phone. If nothing showed, notifications are blocked in phone settings.'; render();
+    },
+    regPush: function () { S.testMsg = 'Registering…'; render(); ensurePush(true).then(function (ok) { S.testMsg = ok ? 'This phone is registered for alerts.' : 'Could not register: ' + (pushErr || 'unknown error'); render(); loadStatus(); }); },
+    testServer: function () { serverTest(0); },
+    testServerLater: function () { serverTest(30); },
+    syncNow: function () { S.testMsg = ''; sync().then(loadStatus); },
     pasteLoc: function () {
       var inp = document.getElementById('locIn');
       if (!navigator.clipboard || !navigator.clipboard.readText) { inp.focus(); toast('Long-press the Location box and tap Paste.'); return; }
@@ -607,12 +805,11 @@
     var timingChanged = !existing || existing.date !== v('date') || existing.time !== v('time') || existing.remind !== +v('remind');
     r.title = v('title'); r.client = v('client'); r.phone = v('phone'); r.location = v('location');
     r.date = v('date'); r.time = v('time'); r.type = TYPES[v('type')] ? v('type') : 'Event'; r.remind = +v('remind') || 0; r.notes = v('notes');
-    if (timingChanged) { r.snoozeUntil = null; r.notifiedFor = null; }
+    if (timingChanged) { r.snoozeUntil = null; r.notifiedFor = null; clearLocalSent(r.id); }
     if (!existing) data.push(r);
-    save();
+    touch(r); persist();
     S.sel = r.date; S.from = 'home';
-    var a = alertAt(r);
-    toast(a && a > Date.now() ? 'Saved. Reminder at ' + fmtClock(a) + ', ' + fmtShort(new Date(a)) + '.' : 'Saved.');
+    toast(when(r).getTime() > Date.now() ? 'Saved. Alerts 15, 10, 5 and 1 min before ' + fmtTime(r.time).s + '.' : 'Saved.');
     go('detail', { id: r.id, edit: null });
     checkAlerts();
   });
@@ -629,8 +826,8 @@
         var obj = JSON.parse(reader.result), list = Array.isArray(obj) ? obj : obj.reminders;
         if (!Array.isArray(list)) throw new Error('bad');
         var ok = list.filter(function (r) { return r && r.id && r.title && /^\d{4}-\d{2}-\d{2}$/.test(r.date) && /^\d{2}:\d{2}$/.test(r.time); });
-        ok.forEach(function (r) { var cur = byId(r.id); if (cur) data[data.indexOf(cur)] = r; else data.push(r); });
-        save(); toast('Restored ' + ok.length + ' reminder' + (ok.length === 1 ? '' : 's') + '.'); render();
+        ok.forEach(function (r) { var cur = byId(r.id); if (cur) data[data.indexOf(cur)] = r; else data.push(r); touch(r); });
+        persist(); toast('Restored ' + ok.length + ' reminder' + (ok.length === 1 ? '' : 's') + '.'); render();
       } catch (err) { toast('That file is not a Vairagya Reminders backup.'); }
     };
     reader.readAsText(e.target.files[0]);
@@ -648,6 +845,7 @@
     if (hid && Date.now() - hid > RELOCK_MS && unlocked() && ['install', 'pin'].indexOf(S.screen) < 0) { lockNow(); }
     load(); checkAlerts();
     if (S.screen === 'home') render();
+    if (unlocked()) { sync(); ensurePush(); }
   });
 
   window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); deferredInstall = e; if (S.screen === 'install') render(); });
@@ -667,4 +865,7 @@
   start();
   checkAlerts();
   setInterval(checkAlerts, 15000);
+  setInterval(function () { if (unlocked() && document.visibilityState === 'visible') sync(); }, 60000);
+  window.addEventListener('online', function () { if (unlocked()) sync(); });
+  if (unlocked()) { sync(); ensurePush(); }
 })();
