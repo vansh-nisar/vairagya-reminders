@@ -6,7 +6,6 @@
   var K_DATA = 'vr_reminders_v1';
   var K_SKIP = 'vr_skip_install';
   var K_ASKED = 'vr_notif_asked';
-  var K_SEED = 'vr_wa_history_loaded';
   var K_LOCKUNTIL = 'vr_lock_until';
   var S_UNLOCK = 'vr_unlocked';
   var S_HIDDEN = 'vr_hidden_at';
@@ -391,24 +390,8 @@
     return { key: 'off', text: 'Off. Turn them on to get alerts.' };
   }
 
-  function seedLoaded() { return !!localStorage.getItem(K_SEED); }
   function b64u8(s) { var bin = atob(s), u = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
-  var seedBusy = false;
-  function autoSeed(pin) {
-    if (seedLoaded() || seedBusy || !window.crypto || !crypto.subtle) return;
-    seedBusy = true;
-    fetch('wa-history.json', { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error('net'); return r.json(); }).then(function (f) {
-      return crypto.subtle.importKey('raw', new TextEncoder().encode('vairagya-wa:' + pin), 'PBKDF2', false, ['deriveKey']).then(function (k) {
-        return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64u8(f.salt), iterations: f.iter, hash: 'SHA-256' }, k, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
-      }).then(function (key) { return crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64u8(f.iv) }, key, b64u8(f.ct)); });
-    }).then(function (buf) {
-      var list = JSON.parse(new TextDecoder().decode(buf)), added = 0;
-      list.forEach(function (r) { if (r && r.id && r.title && !byId(r.id)) { data.push(r); touch(r, 1); added++; } });
-      persist(); localStorage.setItem(K_SEED, String(Date.now())); seedBusy = false;
-      if (S.screen === 'home' || S.screen === 'list' || S.screen === 'settings') render();
-      if (added) toast('Added ' + added + ' tasks from the WhatsApp group.');
-    }).catch(function () { seedBusy = false; });
-  }
+
 
   function ago(ms) { var s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 60 ? s + ' sec ago' : s < 3600 ? Math.round(s / 60) + ' min ago' : fmtClock(ms) + ', ' + fmtShort(new Date(ms)); }
   function row(label, ok, text, btn) {
@@ -455,7 +438,6 @@
       '<div class="list" style="margin-top:14px">' +
         '<div class="setting"><h3>Notifications</h3>' + permRow + srvRow + regRow + schedRow + tests + tips + '</div>' +
         syncCard + devs +
-        (seedLoaded() ? '<div class="setting"><h3>WhatsApp tasks</h3><p>Added from the "Reminder @ Vairagya" group on ' + esc(fmtShort(new Date(+localStorage.getItem(K_SEED)))) + '.</p></div>' : '') +
         '<div class="setting"><h3>Backup</h3><p>' + (API ? 'Reminders are saved on the server and on this phone. You can still download a copy.' : 'Your reminders are saved only on this phone. Download a backup now and then.') + '</p>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn small" data-act="export">Download backup</button>' +
           '<label class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414;cursor:pointer">Restore backup<input type="file" id="importFile" accept="application/json,.json" class="sr"></label></div></div>' +
@@ -702,7 +684,7 @@
       }, function (e) {
         S.pinBusy = false;
         if (e.code === 'bad_pin') { pinResult(document.getElementById('dots'), false); return; }
-        S.pin = ''; S.pinMsg = e.code === 'locked' ? e.message : (v ? 'Wrong PIN, or no internet to check a new PIN.' : 'The first unlock on this phone needs internet. ' + e.message);
+        S.pin = ''; S.pinMsg = (e.code === 'locked' || e.code === 'no_pin') ? e.message : (v ? 'Wrong PIN, or no internet to check a new PIN.' : 'The first unlock on this phone needs internet. ' + e.message);
         render();
       });
     });
@@ -754,7 +736,6 @@
       if (ok) {
         if (dots) dots.classList.add('ok'); fails = 0; S.pinMsg = '';
         sessionStorage.setItem(S_UNLOCK, '1');
-        autoSeed(S.pin);
         if (mustChange) { S.curPin = S.pin; S.forcePin = true; S.sp = null; }
         sync().then(function () { ensurePush(); });
         setTimeout(function () { S.pin = ''; if (mustChange) go('setpin'); else afterUnlock(); }, 300);
@@ -907,8 +888,14 @@
         var obj = JSON.parse(reader.result), list = Array.isArray(obj) ? obj : obj.reminders;
         if (!Array.isArray(list)) throw new Error('bad');
         var ok = list.filter(function (r) { return r && r.id && r.title && /^\d{4}-\d{2}-\d{2}$/.test(r.date) && /^\d{2}:\d{2}$/.test(r.time); });
-        ok.forEach(function (r) { var cur = byId(r.id); if (cur) data[data.indexOf(cur)] = r; else data.push(r); touch(r); });
-        persist(); toast('Restored ' + ok.length + ' reminder' + (ok.length === 1 ? '' : 's') + '.'); render();
+        var addOnly = !!(obj && obj.addOnly), n = 0;
+        ok.forEach(function (r) {
+          var cur = byId(r.id);
+          if (cur && addOnly) return;
+          if (cur) data[data.indexOf(cur)] = r; else data.push(r);
+          touch(r, addOnly ? 1 : undefined); n++;
+        });
+        persist(); if (API) sync(); toast((addOnly ? 'Added ' : 'Restored ') + n + ' reminder' + (n === 1 ? '' : 's') + '.'); render();
       } catch (err) { toast('That file is not a Vairagya Reminders backup.'); }
     };
     reader.readAsText(e.target.files[0]);

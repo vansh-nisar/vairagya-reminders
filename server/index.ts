@@ -3,8 +3,6 @@
 // Routes: health, login, sync, subscribe, unsubscribe, status, test, tick
 
 const ENV = (k: string) => (globalThis as any).Deno?.env.get(k) ?? '';
-// Old 4-digit PIN: accepted only until a new PIN is set from the app (then the new one is stored salted in the database).
-const LEGACY_PIN_HASH = '6377879c21b5ea19e926dae372d526f53d743b06fed64fe417dcf316d64ab80f';
 const ALLOWED = ['https://reminder.vairagyaevents.com', 'http://localhost:8098', 'http://127.0.0.1:8098'];
 const OFFS_TXT = '15, 10, 5 and 1 min before';
 
@@ -57,15 +55,14 @@ async function pbkdf2(pin: string, salt: string, iter: number) {
 async function pinOk(pin: unknown) {
   if (typeof pin !== 'string' || !/^\d{4,8}$/.test(pin)) return false;
   const rec = await pinRec(true);
-  if (rec && rec.hash) return (await pbkdf2(pin, rec.salt, rec.iter)) === rec.hash;
-  return (await sha256hex('vairagya-rem:' + pin)) === LEGACY_PIN_HASH;
+  if (!rec || !rec.hash) return false;
+  return (await pbkdf2(pin, rec.salt, rec.iter)) === rec.hash;
 }
 function weakPin(p: string) {
   if (!/^\d{6,8}$/.test(p)) return 'Use 6 to 8 digits.';
   if (/^(\d)\1+$/.test(p)) return 'Do not use the same digit again and again.';
   const asc = '0123456789012', desc = '9876543210987';
   if (asc.includes(p) || desc.includes(p)) return 'Do not use a simple sequence like 123456.';
-  if (p.startsWith('1223')) return 'Choose a PIN that does not start with the old PIN.';
   return '';
 }
 async function makeToken() {
@@ -231,6 +228,7 @@ export async function handle(req: Request): Promise<Response> {
         try { const sec = await secrets(); out.keys = !!(sec.pub && sec.d && sec.session); } catch (e) { out.keys = false; out.keys_error = String(e).slice(0, 200); }
         try { out.timer = await rpc('vr_setup_cron', { p_url: ENV('SUPABASE_URL').replace(/\/$/, '') + '/functions/v1/vr-api/tick' }); } catch (e) { out.timer = 'error: ' + String(e).slice(0, 200); }
       }
+      try { out.pin_set = !!((await pinRec(true)) || {}).hash; } catch (_) { out.pin_set = false; }
       out.ok = out.db === true && out.keys === true && out.timer === 'scheduled every 30 seconds';
       return json(req, out);
     }
@@ -252,6 +250,7 @@ export async function handle(req: Request): Promise<Response> {
     if (route === 'login') {
       const fails = await rpc('vr_auth', { p_ok: true });
       if (fails >= 10) return json(req, { error: 'locked', message: 'Too many wrong PINs. Try again in 15 minutes.' }, 429);
+      if (!((await pinRec(true)) || {}).hash) return json(req, { error: 'no_pin', message: 'No PIN is set on the server. Ask the admin.' }, 503);
       if (!(await pinOk(body.pin))) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin', message: 'Wrong PIN.' }, 401); }
       const rec = await pinRec();
       return json(req, { token: await makeToken(), vapid: (await secrets()).pub, offsets: OFFS_TXT, must_change_pin: !(rec && rec.hash), pin_len: rec && rec.len ? rec.len : 4 });
