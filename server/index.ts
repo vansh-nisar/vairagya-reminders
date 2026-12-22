@@ -3,7 +3,8 @@
 // Routes: health, login, sync, subscribe, unsubscribe, status, test, tick
 
 const ENV = (k: string) => (globalThis as any).Deno?.env.get(k) ?? '';
-const PIN_HASH = '6377879c21b5ea19e926dae372d526f53d743b06fed64fe417dcf316d64ab80f';
+// Old 4-digit PIN: accepted only until a new PIN is set from the app (then the new one is stored salted in the database).
+const LEGACY_PIN_HASH = '6377879c21b5ea19e926dae372d526f53d743b06fed64fe417dcf316d64ab80f';
 const ALLOWED = ['https://reminder.vairagyaevents.com', 'http://localhost:8098', 'http://127.0.0.1:8098'];
 const OFFS_TXT = '15, 10, 5 and 1 min before';
 
@@ -41,15 +42,42 @@ async function secrets() {
   }
   return (SEC = { pub: s.vapid.public, d: s.vapid.d, session: typeof s.session === 'string' ? s.session : String(s.session) });
 }
+// ---------- PIN (stored salted with PBKDF2 in vr_state, key 'pin') ----------
+let PIN: { at: number; rec: any } | null = null;
+async function pinRec(fresh = false) {
+  if (!fresh && PIN && Date.now() - PIN.at < 15000) return PIN.rec;
+  const rows = await table('GET', 'vr_state?select=v&k=eq.pin');
+  PIN = { at: Date.now(), rec: rows && rows[0] ? rows[0].v : null };
+  return PIN.rec;
+}
+async function pbkdf2(pin: string, salt: string, iter: number) {
+  const k = await crypto.subtle.importKey('raw', te.encode(pin), 'PBKDF2', false, ['deriveBits']);
+  return b64u(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64u(salt), iterations: iter }, k, 256));
+}
+async function pinOk(pin: unknown) {
+  if (typeof pin !== 'string' || !/^\d{4,8}$/.test(pin)) return false;
+  const rec = await pinRec(true);
+  if (rec && rec.hash) return (await pbkdf2(pin, rec.salt, rec.iter)) === rec.hash;
+  return (await sha256hex('vairagya-rem:' + pin)) === LEGACY_PIN_HASH;
+}
+function weakPin(p: string) {
+  if (!/^\d{6,8}$/.test(p)) return 'Use 6 to 8 digits.';
+  if (/^(\d)\1+$/.test(p)) return 'Do not use the same digit again and again.';
+  const asc = '0123456789012', desc = '9876543210987';
+  if (asc.includes(p) || desc.includes(p)) return 'Do not use a simple sequence like 123456.';
+  if (p.startsWith('1223')) return 'Choose a PIN that does not start with the old PIN.';
+  return '';
+}
 async function makeToken() {
-  const exp = Date.now() + 365 * 24 * 3600 * 1000;
-  return exp + '.' + (await hmac((await secrets()).session, 'vr:' + exp));
+  const exp = Date.now() + 365 * 24 * 3600 * 1000, ver = ((await pinRec()) || {}).ver || 0;
+  return exp + '.' + ver + '.' + (await hmac((await secrets()).session, 'vr:' + exp + ':' + ver));
 }
 async function checkToken(t: unknown) {
   if (typeof t !== 'string') return false;
-  const [exp, sig] = t.split('.');
-  if (!exp || !sig || +exp < Date.now()) return false;
-  return (await hmac((await secrets()).session, 'vr:' + exp)) === sig;
+  const [exp, ver, sig] = t.split('.');
+  if (!exp || !ver || !sig || +exp < Date.now()) return false;
+  if (+ver !== (((await pinRec()) || {}).ver || 0)) return false;
+  return (await hmac((await secrets()).session, 'vr:' + exp + ':' + ver)) === sig;
 }
 
 // ---------- database (PostgREST RPC with the service key) ----------
@@ -224,13 +252,25 @@ export async function handle(req: Request): Promise<Response> {
     if (route === 'login') {
       const fails = await rpc('vr_auth', { p_ok: true });
       if (fails >= 10) return json(req, { error: 'locked', message: 'Too many wrong PINs. Try again in 15 minutes.' }, 429);
-      const ok = typeof body.pin === 'string' && (await sha256hex('vairagya-rem:' + body.pin)) === PIN_HASH;
-      if (!ok) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin' }, 401); }
-      return json(req, { token: await makeToken(), vapid: (await secrets()).pub, offsets: OFFS_TXT });
+      if (!(await pinOk(body.pin))) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin', message: 'Wrong PIN.' }, 401); }
+      const rec = await pinRec();
+      return json(req, { token: await makeToken(), vapid: (await secrets()).pub, offsets: OFFS_TXT, must_change_pin: !(rec && rec.hash), pin_len: rec && rec.len ? rec.len : 4 });
     }
 
     if (!(await checkToken(body.token))) return json(req, { error: 'auth' }, 401);
 
+    if (route === 'set_pin') {
+      const fails = await rpc('vr_auth', { p_ok: true });
+      if (fails >= 10) return json(req, { error: 'locked', message: 'Too many wrong PINs. Try again in 15 minutes.' }, 429);
+      if (!(await pinOk(body.current))) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin', message: 'The current PIN is wrong.' }, 401); }
+      const np = String(body.pin || ''), why = weakPin(np);
+      if (why) return json(req, { error: 'weak_pin', message: why }, 400);
+      const old = (await pinRec(true)) || {}, salt = b64u(crypto.getRandomValues(new Uint8Array(16))), iter = 150000;
+      const rec = { salt, iter, hash: await pbkdf2(np, salt, iter), ver: (old.ver || 0) + 1, len: np.length, at: new Date().toISOString() };
+      await table('POST', 'vr_state?on_conflict=k', { k: 'pin', v: rec, at: new Date().toISOString() }, 'resolution=merge-duplicates,return=minimal');
+      PIN = { at: Date.now(), rec };
+      return json(req, { ok: true, token: await makeToken(), pin_len: rec.len });
+    }
     if (route === 'sync') {
       const changes = Array.isArray(body.changes) ? body.changes.slice(0, 2000) : [];
       const since = typeof body.since === 'string' && body.since ? body.since : null;

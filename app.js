@@ -3,7 +3,6 @@
   'use strict';
 
   // ---------- config ----------
-  var PIN_HASH = '6377879c21b5ea19e926dae372d526f53d743b06fed64fe417dcf316d64ab80f';
   var K_DATA = 'vr_reminders_v1';
   var K_SKIP = 'vr_skip_install';
   var K_ASKED = 'vr_notif_asked';
@@ -13,11 +12,11 @@
   var S_HIDDEN = 'vr_hidden_at';
   var RELOCK_MS = 5 * 60 * 1000;
   // ---------- server (Supabase function) ----------
-  var API = '';  // set after server setup, e.g. https://<project>.supabase.co/functions/v1/vr-api
+  var API = 'https://gfmlbmtengtvigwpjlss.supabase.co/functions/v1/vr-api';
   var VAPID_PUBLIC = '';  // the server sends its push key at login
   var OFFSETS = [15, 10, 5, 1];
   var K_TOKEN = 'vr_token', K_DIRTY = 'vr_dirty', K_DEL = 'vr_deleted', K_CURSOR = 'vr_cursor', K_SYNCAT = 'vr_synced_at';
-  var K_PUSHEP = 'vr_push_endpoint', K_PUSHAT = 'vr_push_at', K_LSENT = 'vr_local_sent', K_MIG = 'vr_migrated_v6', S_PIN = 'vr_pin_tmp', K_VAPID = 'vr_vapid';
+  var K_PUSHEP = 'vr_push_endpoint', K_PUSHAT = 'vr_push_at', K_LSENT = 'vr_local_sent', K_MIG = 'vr_migrated_v6', S_PIN = 'vr_pin_tmp', K_VAPID = 'vr_vapid', K_PINV = 'vr_pin_verifier', K_PINLEN = 'vr_pin_len';
   var TYPES = {
     'Site visit': { bg: '#FAD3DE', fg: '#6B2A3D' },
     'Meeting': { bg: '#DDD9F7', fg: '#3B3760' },
@@ -169,24 +168,46 @@
       '</div></div></main>';
   }
 
+  function pinLen() { return +localStorage.getItem(K_PINLEN) || 4; }
+  function dotsHtml(val, len) {
+    var n = Math.max(len, val.length), d = '';
+    for (var i = 0; i < n; i++) d += '<span class="dot' + (i < val.length ? ' on' : '') + '"></span>';
+    return '<div class="dots" id="dots" role="img" aria-label="' + val.length + ' digits entered">' + d + '</div>';
+  }
+  function keypad(act, disabled) {
+    return '<div class="keypad">' + ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'ok', '0', 'del'].map(function (k) {
+      var dis = disabled ? ' disabled' : '';
+      if (k === 'del') return '<button type="button" class="key plain" data-act="' + act + '" data-k="del" aria-label="Delete"' + dis + '>⌫</button>';
+      if (k === 'ok') return '<button type="button" class="key plain" data-act="' + act + '" data-k="ok" aria-label="OK" style="font-size:17px;font-weight:800"' + dis + '>OK</button>';
+      return '<button type="button" class="key" data-act="' + act + '" data-k="' + k + '" aria-label="Digit ' + k + '"' + dis + '>' + k + '</button>';
+    }).join('') + '</div>';
+  }
   function vPin() {
     var lockLeft = Math.max(0, (+localStorage.getItem(K_LOCKUNTIL) || 0) - Date.now());
-    var dots = '';
-    for (var i = 0; i < 4; i++) dots += '<span class="dot' + (i < S.pin.length ? ' on' : '') + '"></span>';
-    var keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'del'].map(function (k) {
-      if (!k) return '<span></span>';
-      if (k === 'del') return '<button type="button" class="key plain" data-act="key" data-k="del" aria-label="Delete"' + (lockLeft ? ' disabled' : '') + '>⌫</button>';
-      return '<button type="button" class="key" data-act="key" data-k="' + k + '" aria-label="Digit ' + k + '"' + (lockLeft ? ' disabled' : '') + '>' + k + '</button>';
-    }).join('');
-    var msg = lockLeft ? 'Too many tries. Wait ' + Math.ceil(lockLeft / 1000) + ' s.' : '';
+    var msg = lockLeft ? 'Too many tries. Wait ' + Math.ceil(lockLeft / 1000) + ' s.' : (S.pinMsg || '');
+    var known = !!localStorage.getItem(K_PINV);
     return '<main class="screen center" style="padding-top:calc(clamp(18px,6vh,56px) + env(safe-area-inset-top))">' +
       LOGO(64) +
       '<h1 style="margin-top:clamp(12px,3vh,28px);font-size:clamp(23px,6.6vw,28px)">Enter your <span class="serif">PIN</span></h1>' +
-      '<p class="muted" style="margin-top:6px;font-size:14px">Only for the Vairagya Events office</p>' +
-      '<div class="dots" id="dots" role="img" aria-label="' + S.pin.length + ' of 4 digits entered">' + dots + '</div>' +
+      '<p class="muted" style="margin-top:6px;font-size:14px">' + (known ? 'Only for the Vairagya Events office' : 'Type the PIN, then tap OK') + '</p>' +
+      dotsHtml(S.pin, known ? pinLen() : 4) +
       '<div class="pinmsg" id="pinmsg" role="alert">' + esc(msg) + '</div>' +
-      '<div class="keypad">' + keys + '</div>' +
+      keypad('key', !!lockLeft || S.pinBusy) +
       '<p class="muted" style="margin-top:clamp(12px,3vh,26px);font-size:13px">Forgot the PIN? Ask the office admin.</p></main>';
+  }
+  function vSetPin() {
+    var st = S.sp || (S.sp = { stage: S.curPin ? 'new' : 'cur', val: '', first: '', msg: '' });
+    var heads = { cur: 'Enter your <span class="serif">current</span> PIN', 'new': 'Choose a <span class="serif">new</span> PIN', confirm: 'Type the new PIN <span class="serif">again</span>' };
+    var subs = { cur: 'To change the PIN, first enter the one you use now.', 'new': '6 to 8 digits. Every phone will use this new PIN.', confirm: 'To make sure there is no typing mistake.' };
+    return '<main class="screen center" style="padding-top:calc(clamp(18px,6vh,56px) + env(safe-area-inset-top))">' +
+      LOGO(56) +
+      (S.forcePin ? '<p style="margin-top:14px;max-width:320px;font-size:14px;line-height:1.5;background:#FFF4D6;color:#5A4A14;border-radius:14px;padding:10px 14px">For safety, the old 4-digit PIN must be replaced with a new 6–8 digit PIN before using the app.</p>' : '') +
+      '<h1 style="margin-top:clamp(12px,3vh,22px);font-size:clamp(22px,6.2vw,27px)">' + heads[st.stage] + '</h1>' +
+      '<p class="muted" style="margin-top:6px;font-size:14px;max-width:300px">' + subs[st.stage] + '</p>' +
+      dotsHtml(st.val, st.stage === 'cur' ? pinLen() : (st.stage === 'confirm' ? st.first.length : 6)) +
+      '<div class="pinmsg" id="pinmsg" role="alert">' + esc(st.msg || '') + '</div>' +
+      keypad('skey', !!S.pinBusy) +
+      (S.forcePin ? '' : '<button type="button" class="btn ghost" style="margin-top:10px" data-act="settings">Cancel</button>') + '</main>';
   }
 
   function vNotify() {
@@ -439,11 +460,11 @@
           '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn small" data-act="export">Download backup</button>' +
           '<label class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414;cursor:pointer">Restore backup<input type="file" id="importFile" accept="application/json,.json" class="sr"></label></div></div>' +
         '<div class="setting"><h3>App</h3><p>' + (standalone() ? 'Installed on Home Screen.' : 'Running in the browser. Add it to your Home Screen for notifications.') + ' ' + data.length + ' reminder' + (data.length === 1 ? '' : 's') + ' on this phone.</p>' +
-          '<button type="button" class="btn small" data-act="lock">' + I.lock + ' Lock now</button></div>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn small" data-act="lock">' + I.lock + ' Lock now</button>' + (API ? '<button type="button" class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414" data-act="changePin">Change PIN</button>' : '') + '</div></div>' +
       '</div>' + nav('settings') + '</main>';
   }
 
-  var VIEWS = { install: vInstall, pin: vPin, notify: vNotify, home: vHome, list: vList, form: vForm, detail: vDetail, settings: vSettings };
+  var VIEWS = { install: vInstall, pin: vPin, setpin: vSetPin, notify: vNotify, home: vHome, list: vList, form: vForm, detail: vDetail, settings: vSettings };
   function render() {
     app.innerHTML = VIEWS[S.screen](); if (S.screen === 'pin' && pinTimer == null) startPinTimer(); }
 
@@ -523,13 +544,6 @@
         });
       }, function () { var e = new Error('No internet or server not reachable.'); e.code = 'net'; throw e; });
   }
-  function serverLogin(pin) {
-    if (!API || !pin) return Promise.resolve(false);
-    return api('login', { pin: pin }).then(function (j) {
-      localStorage.setItem(K_TOKEN, j.token); if (j.vapid) localStorage.setItem(K_VAPID, j.vapid); sessionStorage.removeItem(S_PIN); lastSyncErr = '';
-      return true;
-    }).catch(function (e) { lastSyncErr = e.message; return false; });
-  }
   function migrateOnce() {
     if (localStorage.getItem(K_MIG)) return;
     var d = jget(K_DIRTY, {});
@@ -560,11 +574,7 @@
   function sync() {
     if (!API) return Promise.resolve();
     var tok = localStorage.getItem(K_TOKEN);
-    if (!tok) {
-      var pin = sessionStorage.getItem(S_PIN);
-      if (!pin) { lastSyncErr = 'Unlock with your PIN to connect to the server.'; return Promise.resolve(); }
-      return serverLogin(pin).then(function (ok) { if (ok) { ensurePush(); return sync(); } });
-    }
+    if (!tok) { lastSyncErr = 'Lock and unlock with your PIN to connect to the server.'; return Promise.resolve(); }
     if (syncing) { syncAgain = true; return Promise.resolve(); }
     syncing = true; migrateOnce();
     var dirty = jget(K_DIRTY, {}), tombs = jget(K_DEL, {}), changes = [], sentAt = {};
@@ -582,7 +592,7 @@
       if (changed) { save(); if (['home', 'list', 'detail'].indexOf(S.screen) >= 0) render(); }
     }).catch(function (e) {
       lastSyncErr = e.message;
-      if (e.code === 'auth') localStorage.removeItem(K_TOKEN);
+      if (e.code === 'auth') signedOut('Please enter the PIN again. It may have been changed.');
     }).then(function () {
       syncing = false;
       if (syncAgain) { syncAgain = false; syncSoon(300); }
@@ -655,32 +665,101 @@
       else if (left <= 0 && localStorage.getItem(K_LOCKUNTIL)) { localStorage.removeItem(K_LOCKUNTIL); fails = 0; render(); }
     }, 500);
   }
+  function b64uEnc(u) { var bin = ''; u = new Uint8Array(u); for (var i = 0; i < u.length; i++) bin += String.fromCharCode(u[i]); return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+  function pinHash(pin, salt) {
+    return crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']).then(function (k) {
+      return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: keyBytes(salt), iterations: 120000 }, k, 256);
+    }).then(b64uEnc);
+  }
+  function saveVerifier(pin) {
+    var salt = b64uEnc(crypto.getRandomValues(new Uint8Array(16)));
+    return pinHash(pin, salt).then(function (h) { jset(K_PINV, { salt: salt, hash: h }); localStorage.setItem(K_PINLEN, String(pin.length)); });
+  }
+  function storeLogin(j) {
+    localStorage.setItem(K_TOKEN, j.token); if (j.vapid) localStorage.setItem(K_VAPID, j.vapid);
+    if (j.pin_len) localStorage.setItem(K_PINLEN, String(j.pin_len));
+  }
   function pinPress(k) {
-    if ((+localStorage.getItem(K_LOCKUNTIL) || 0) > Date.now()) return;
+    if ((+localStorage.getItem(K_LOCKUNTIL) || 0) > Date.now() || S.pinBusy) return;
+    S.pinMsg = '';
     if (k === 'del') S.pin = S.pin.slice(0, -1);
-    else if (S.pin.length < 4) S.pin += k;
+    else if (k === 'ok') { pinSubmit(); return; }
+    else if (S.pin.length < 8) S.pin += k;
     render();
-    if (S.pin.length === 4) {
-      var dots = document.getElementById('dots');
-      sha256('vairagya-rem:' + S.pin).then(function (hx) { pinResult(dots, hx === PIN_HASH); });
+    if (localStorage.getItem(K_PINV) && S.pin.length === pinLen()) pinSubmit();
+  }
+  function pinSubmit() {
+    var pin = S.pin, dots = document.getElementById('dots');
+    if (pin.length < 4) { S.pinMsg = 'Enter your PIN.'; render(); return; }
+    var v = jget(K_PINV, null);
+    (v ? pinHash(pin, v.salt).then(function (h) { return h === v.hash; }) : Promise.resolve(false)).then(function (ok) {
+      if (ok) { pinResult(dots, true, false); return; }
+      if (!API) { pinResult(dots, false); return; }
+      S.pinBusy = true; S.pinMsg = 'Checking…'; render();
+      api('login', { pin: pin }).then(function (j) {
+        S.pinBusy = false; storeLogin(j);
+        return saveVerifier(pin).then(function () { pinResult(document.getElementById('dots'), true, !!j.must_change_pin); });
+      }, function (e) {
+        S.pinBusy = false;
+        if (e.code === 'bad_pin') { pinResult(document.getElementById('dots'), false); return; }
+        S.pin = ''; S.pinMsg = e.code === 'locked' ? e.message : (v ? 'Wrong PIN, or no internet to check a new PIN.' : 'The first unlock on this phone needs internet. ' + e.message);
+        render();
+      });
+    });
+  }
+  function signedOut(msg) {
+    localStorage.removeItem(K_TOKEN); localStorage.removeItem(K_PINV);
+    S.pinMsg = msg; lockNow();
+  }
+  function setPinPress(k) {
+    var st = S.sp; if (!st || S.pinBusy) return;
+    st.msg = '';
+    if (k === 'del') { st.val = st.val.slice(0, -1); render(); return; }
+    if (k !== 'ok') { if (st.val.length < 8) st.val += k; render(); if (!(st.stage === 'cur' && st.val.length === pinLen() && localStorage.getItem(K_PINV)) && !(st.stage === 'confirm' && st.val.length === st.first.length)) return; }
+    if (st.stage === 'cur') {
+      if (st.val.length < 4) { st.msg = 'Enter your current PIN.'; render(); return; }
+      S.curPin = st.val; st.stage = 'new'; st.val = ''; render(); return;
     }
+    if (st.stage === 'new') {
+      if (!/^\d{6,8}$/.test(st.val)) { st.msg = 'Use 6 to 8 digits.'; render(); return; }
+      st.first = st.val; st.stage = 'confirm'; st.val = ''; render(); return;
+    }
+    if (st.val !== st.first) { st.stage = 'new'; st.val = ''; st.first = ''; st.msg = 'The two PINs did not match. Try again.'; render(); return; }
+    var tok = localStorage.getItem(K_TOKEN), np = st.val;
+    if (!API || !tok) { st.msg = 'Connect to the server first (internet needed).'; render(); return; }
+    S.pinBusy = true; st.msg = 'Saving…'; render();
+    api('set_pin', { token: tok, current: S.curPin, pin: np }).then(function (j) {
+      localStorage.setItem(K_TOKEN, j.token);
+      return saveVerifier(np).then(function () {
+        S.pinBusy = false; S.curPin = null; S.sp = null; var forced = S.forcePin; S.forcePin = false;
+        toast('New PIN saved. Use it on every phone from now on.');
+        if (forced) afterUnlock(); else go('settings');
+        sync().then(function () { ensurePush(true); });
+      });
+    }).catch(function (e) {
+      S.pinBusy = false;
+      if (e.code === 'bad_pin') { S.curPin = null; st.stage = 'cur'; st.val = ''; st.first = ''; }
+      else if (e.code === 'weak_pin') { st.stage = 'new'; st.val = ''; st.first = ''; }
+      else { st.val = ''; }
+      st.msg = e.message; render();
+    });
   }
   function sha256(txt) {
     return crypto.subtle.digest('SHA-256', new TextEncoder().encode(txt)).then(function (b) {
       return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
     });
   }
-  function pinResult(dots, ok) {
+  function pinResult(dots, ok, mustChange) {
     {
       if (ok) {
-        dots.classList.add('ok'); fails = 0;
+        if (dots) dots.classList.add('ok'); fails = 0; S.pinMsg = '';
         sessionStorage.setItem(S_UNLOCK, '1');
         autoSeed(S.pin);
-        if (API && !localStorage.getItem(K_TOKEN)) sessionStorage.setItem(S_PIN, S.pin);
+        if (mustChange) { S.curPin = S.pin; S.forcePin = true; S.sp = null; }
         sync().then(function () { ensurePush(); });
-        setTimeout(function () { S.pin = ''; afterUnlock(); }, 300);
+        setTimeout(function () { S.pin = ''; if (mustChange) go('setpin'); else afterUnlock(); }, 300);
       } else {
-        fails++; dots.classList.add('bad');
+        fails++; if (dots) dots.classList.add('bad');
         document.getElementById('pinmsg').textContent = 'Wrong PIN. Try again.';
         if (fails >= 5) localStorage.setItem(K_LOCKUNTIL, String(Date.now() + 30000));
         setTimeout(function () { S.pin = ''; render(); if (fails < 5) document.getElementById('pinmsg').textContent = 'Wrong PIN. Try again.'; }, 650);
@@ -723,6 +802,8 @@
     added: function () { if (standalone()) { start(); return; } toast(S.os === 'ios' ? 'Now close Safari and open "Reminders" from your Home Screen.' : 'Now open "Vairagya Reminders" from your Home Screen.'); },
     skipInstall: function () { localStorage.setItem(K_SKIP, '1'); start(); },
     key: function (el) { pinPress(el.dataset.k); },
+    skey: function (el) { setPinPress(el.dataset.k); },
+    changePin: function () { S.curPin = null; S.forcePin = false; S.sp = null; go('setpin'); },
     allowNotif: function () { requestNotif(S.screen === 'notify'); },
     skipNotif: function () { setNotifAsked(); var t = S.id; if (t && byId(t)) go('detail', { id: t }); else go('home'); },
     home: function () { go('home'); },
@@ -834,9 +915,11 @@
   });
 
   document.addEventListener('keydown', function (e) {
-    if (S.screen !== 'pin') return;
-    if (/^[0-9]$/.test(e.key)) pinPress(e.key);
-    else if (e.key === 'Backspace') pinPress('del');
+    var f = S.screen === 'pin' ? pinPress : S.screen === 'setpin' ? setPinPress : null;
+    if (!f) return;
+    if (/^[0-9]$/.test(e.key)) f(e.key);
+    else if (e.key === 'Backspace') f('del');
+    else if (e.key === 'Enter') f('ok');
   });
 
   document.addEventListener('visibilitychange', function () {
