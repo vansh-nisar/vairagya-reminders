@@ -1,6 +1,6 @@
 // Vairagya Reminders server (Supabase Edge Function "vr-api").
 // No imports: Web Push (VAPID + aes128gcm) is done with WebCrypto.
-// Routes: health, login, sync, subscribe, unsubscribe, status, test, tick
+// Routes: health, admins, login, set_pin, admin_add, admin_reset, admin_remove, admin_rename, sync, subscribe, unsubscribe, status, test, tick
 
 const ENV = (k: string) => (globalThis as any).Deno?.env.get(k) ?? '';
 const ALLOWED = ['https://reminder.vairagyaevents.com', 'http://localhost:8098', 'http://127.0.0.1:8098'];
@@ -40,24 +40,37 @@ async function secrets() {
   }
   return (SEC = { pub: s.vapid.public, d: s.vapid.d, session: typeof s.session === 'string' ? s.session : String(s.session) });
 }
-// ---------- PIN (stored salted with PBKDF2 in vr_state, key 'pin') ----------
-let PIN: { at: number; rec: any } | null = null;
-async function pinRec(fresh = false) {
-  if (!fresh && PIN && Date.now() - PIN.at < 15000) return PIN.rec;
-  const rows = await table('GET', 'vr_state?select=v&k=eq.pin');
-  PIN = { at: Date.now(), rec: rows && rows[0] ? rows[0].v : null };
-  return PIN.rec;
+// ---------- admins (each has a name and own PIN, stored salted with PBKDF2 in vr_state 'admins') ----------
+type Admin = { id: string; name: string; salt: string; iter: number; hash: string; ver: number; len: number; temp: boolean; at: string };
+let ADM: { at: number; list: Admin[] } | null = null;
+async function stateGet(k: string) { const r = await table('GET', 'vr_state?select=v&k=eq.' + k); return r && r[0] ? r[0].v : null; }
+async function stateSet(k: string, v: unknown) { await table('POST', 'vr_state?on_conflict=k', { k, v, at: new Date().toISOString() }, 'resolution=merge-duplicates,return=minimal'); }
+async function admins(fresh = false): Promise<Admin[]> {
+  if (!fresh && ADM && Date.now() - ADM.at < 15000) return ADM.list;
+  const a = await stateGet('admins');
+  let list: Admin[] = a && Array.isArray(a.list) ? a.list : [];
+  if (!a) {
+    // One-time move from the single shared PIN (key 'pin') to the first admin.
+    const p = await stateGet('pin');
+    if (p && p.hash) { list = [{ id: 'a1', name: 'Owner', salt: p.salt, iter: p.iter, hash: p.hash, ver: 1, len: p.len || 6, temp: false, at: new Date().toISOString() }]; await saveAdmins(list); }
+  }
+  ADM = { at: Date.now(), list };
+  return list;
 }
+async function saveAdmins(list: Admin[]) { await stateSet('admins', { list }); ADM = { at: Date.now(), list }; }
+const pub = (a: Admin) => ({ id: a.id, name: a.name, temp: !!a.temp });
 async function pbkdf2(pin: string, salt: string, iter: number) {
   const k = await crypto.subtle.importKey('raw', te.encode(pin), 'PBKDF2', false, ['deriveBits']);
   return b64u(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64u(salt), iterations: iter }, k, 256));
 }
-async function pinOk(pin: unknown) {
-  if (typeof pin !== 'string' || !/^\d{4,8}$/.test(pin)) return false;
-  const rec = await pinRec(true);
-  if (!rec || !rec.hash) return false;
-  return (await pbkdf2(pin, rec.salt, rec.iter)) === rec.hash;
+async function hashPin(pin: string) { const salt = b64u(crypto.getRandomValues(new Uint8Array(16))), iter = 150000; return { salt, iter, hash: await pbkdf2(pin, salt, iter), len: pin.length }; }
+async function pinMatches(a: Admin | undefined, pin: unknown) {
+  if (!a || typeof pin !== 'string' || !/^\d{4,8}$/.test(pin)) return false;
+  return (await pbkdf2(pin, a.salt, a.iter)) === a.hash;
 }
+function digits(n: number) { const u = crypto.getRandomValues(new Uint32Array(n)); let s = ''; for (let i = 0; i < n; i++) s += String(u[i] % 10); return s; }
+function startCode() { let c = digits(6); while (weakPin(c)) c = digits(6); return c; }
+function cleanName(v: unknown) { return String(v || '').replace(/\s+/g, ' ').trim().slice(0, 30); }
 function weakPin(p: string) {
   if (!/^\d{6,8}$/.test(p)) return 'Use 6 to 8 digits.';
   if (/^(\d)\1+$/.test(p)) return 'Do not use the same digit again and again.';
@@ -65,16 +78,20 @@ function weakPin(p: string) {
   if (asc.includes(p) || desc.includes(p)) return 'Do not use a simple sequence like 123456.';
   return '';
 }
-async function makeToken() {
-  const exp = Date.now() + 365 * 24 * 3600 * 1000, ver = ((await pinRec()) || {}).ver || 0;
-  return exp + '.' + ver + '.' + (await hmac((await secrets()).session, 'vr:' + exp + ':' + ver));
+async function makeToken(a: Admin) {
+  const exp = Date.now() + 365 * 24 * 3600 * 1000;
+  return exp + '.' + a.id + '.' + a.ver + '.' + (await hmac((await secrets()).session, 'vr2:' + exp + ':' + a.id + ':' + a.ver));
 }
-async function checkToken(t: unknown) {
-  if (typeof t !== 'string') return false;
-  const [exp, ver, sig] = t.split('.');
-  if (!exp || !ver || !sig || +exp < Date.now()) return false;
-  if (+ver !== (((await pinRec()) || {}).ver || 0)) return false;
-  return (await hmac((await secrets()).session, 'vr:' + exp + ':' + ver)) === sig;
+async function checkToken(t: unknown): Promise<Admin | null> {
+  if (typeof t !== 'string') return null;
+  const [exp, id, ver, sig] = t.split('.');
+  if (!exp || !id || !ver || !sig || +exp < Date.now()) return null;
+  if ((await hmac((await secrets()).session, 'vr2:' + exp + ':' + id + ':' + ver)) !== sig) return null;
+  const a = (await admins()).find((x) => x.id === id);
+  return a && a.ver === +ver ? a : null;
+}
+async function dropSubsOf(id: string) {
+  for (const s of await db.subs()) if (s.sub && s.sub.admin === id) await db.delSub(s.endpoint);
 }
 
 // ---------- database (PostgREST RPC with the service key) ----------
@@ -228,7 +245,7 @@ export async function handle(req: Request): Promise<Response> {
         try { const sec = await secrets(); out.keys = !!(sec.pub && sec.d && sec.session); } catch (e) { out.keys = false; out.keys_error = String(e).slice(0, 200); }
         try { out.timer = await rpc('vr_setup_cron', { p_url: ENV('SUPABASE_URL').replace(/\/$/, '') + '/functions/v1/vr-api/tick' }); } catch (e) { out.timer = 'error: ' + String(e).slice(0, 200); }
       }
-      try { out.pin_set = !!((await pinRec(true)) || {}).hash; } catch (_) { out.pin_set = false; }
+      try { const l = await admins(true); out.admins = l.length; out.pin_set = l.some((a) => !a.temp); if (!l.length) { out.setup = 'waiting for first admin: setup code is in table vr_state, row setup'; const st = await stateGet('setup'); if (!st || !st.code) await stateSet('setup', { code: digits(8), at: new Date().toISOString() }); } } catch (_) { out.pin_set = false; }
       out.ok = out.db === true && out.keys === true && out.timer === 'scheduled every 30 seconds';
       return json(req, out);
     }
@@ -238,7 +255,8 @@ export async function handle(req: Request): Promise<Response> {
       try { due = (await rpc('vr_due', { p_key: req.headers.get('x-cron-key') || '' })) || []; }
       catch (e) { if (/forbidden/.test(String(e))) return json(req, { error: 'forbidden' }, 403); throw e; }
       if (!due.length) return json(req, { due: 0 });
-      const subs = await db.subs();
+      const ids = new Set((await admins()).map((a) => a.id));
+      const subs = (await db.subs()).filter((s) => !(s.sub && s.sub.admin) || ids.has(s.sub.admin));
       const results: any[] = [];
       for (const row of due) {
         const msg = buildMsg(row);
@@ -247,28 +265,76 @@ export async function handle(req: Request): Promise<Response> {
       return json(req, { due: due.length, subs: subs.length, sent: results.filter((r) => r.ok).length, results });
     }
 
+    if (route === 'admins') {
+      const list = await admins(true);
+      if (!list.length) { const st = await stateGet('setup'); if (!st || !st.code) await stateSet('setup', { code: digits(8), at: new Date().toISOString() }); }
+      return json(req, { setup: !list.length, admins: list.map((a) => ({ id: a.id, name: a.name })) });
+    }
+
     if (route === 'login') {
       const fails = await rpc('vr_auth', { p_ok: true });
       if (fails >= 10) return json(req, { error: 'locked', message: 'Too many wrong PINs. Try again in 15 minutes.' }, 429);
-      if (!((await pinRec(true)) || {}).hash) return json(req, { error: 'no_pin', message: 'No PIN is set on the server. Ask the admin.' }, 503);
-      if (!(await pinOk(body.pin))) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin', message: 'Wrong PIN.' }, 401); }
-      const rec = await pinRec();
-      return json(req, { token: await makeToken(), vapid: (await secrets()).pub, offsets: OFFS_TXT, must_change_pin: !(rec && rec.hash), pin_len: rec && rec.len ? rec.len : 4 });
+      const list = await admins(true);
+      let a: Admin | undefined;
+      if (body.setup === true) {
+        if (list.length) return json(req, { error: 'setup_done', message: 'Setup is already done. Pick your name.' }, 409);
+        const st = await stateGet('setup'), name = cleanName(body.name);
+        if (!name) return json(req, { error: 'bad_name', message: 'Type your name.' }, 400);
+        if (!st || !st.code || typeof body.pin !== 'string' || body.pin !== st.code) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin', message: 'Wrong setup code.' }, 401); }
+        a = { id: 'a' + digits(6), name, ...(await hashPin(body.pin)), ver: 1, temp: true, at: new Date().toISOString() };
+        await saveAdmins([a]); await stateSet('setup', { used: new Date().toISOString() });
+      } else {
+        a = list.find((x) => x.id === body.admin);
+        if (!a) return json(req, { error: 'no_admin', message: 'This admin was removed. Pick your name again.' }, 404);
+        if (!(await pinMatches(a, body.pin))) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin', message: 'Wrong PIN.' }, 401); }
+      }
+      return json(req, { token: await makeToken(a), me: { id: a.id, name: a.name }, vapid: (await secrets()).pub, offsets: OFFS_TXT, must_change_pin: !!a.temp, pin_len: a.len });
     }
 
-    if (!(await checkToken(body.token))) return json(req, { error: 'auth' }, 401);
+    const me = await checkToken(body.token);
+    if (!me) return json(req, { error: 'auth' }, 401);
 
     if (route === 'set_pin') {
       const fails = await rpc('vr_auth', { p_ok: true });
       if (fails >= 10) return json(req, { error: 'locked', message: 'Too many wrong PINs. Try again in 15 minutes.' }, 429);
-      if (!(await pinOk(body.current))) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin', message: 'The current PIN is wrong.' }, 401); }
-      const np = String(body.pin || ''), why = weakPin(np);
+      if (!(await pinMatches(me, body.current))) { await rpc('vr_auth', { p_ok: false }); return json(req, { error: 'bad_pin', message: 'The current PIN is wrong.' }, 401); }
+      const np = String(body.pin || ''), why = weakPin(np) || (np === body.current ? 'Choose a PIN different from the old one.' : '');
       if (why) return json(req, { error: 'weak_pin', message: why }, 400);
-      const old = (await pinRec(true)) || {}, salt = b64u(crypto.getRandomValues(new Uint8Array(16))), iter = 150000;
-      const rec = { salt, iter, hash: await pbkdf2(np, salt, iter), ver: (old.ver || 0) + 1, len: np.length, at: new Date().toISOString() };
-      await table('POST', 'vr_state?on_conflict=k', { k: 'pin', v: rec, at: new Date().toISOString() }, 'resolution=merge-duplicates,return=minimal');
-      PIN = { at: Date.now(), rec };
-      return json(req, { ok: true, token: await makeToken(), pin_len: rec.len });
+      const list = await admins(true), i = list.findIndex((x) => x.id === me.id);
+      if (i < 0) return json(req, { error: 'auth' }, 401);
+      list[i] = { ...list[i], ...(await hashPin(np)), ver: list[i].ver + 1, temp: false, at: new Date().toISOString() };
+      await saveAdmins(list);
+      return json(req, { ok: true, token: await makeToken(list[i]), pin_len: list[i].len });
+    }
+    if (me.temp) return json(req, { error: 'must_change_pin', message: 'Choose your own PIN first.' }, 403);
+
+    if (route === 'admin_add') {
+      const list = await admins(true), name = cleanName(body.name);
+      if (!name) return json(req, { error: 'bad_name', message: 'Type a name.' }, 400);
+      if (list.length >= 15) return json(req, { error: 'too_many', message: 'Up to 15 admins.' }, 400);
+      if (list.some((x) => x.name.toLowerCase() === name.toLowerCase())) return json(req, { error: 'bad_name', message: 'There is already an admin with this name.' }, 400);
+      const code = startCode(), a: Admin = { id: 'a' + digits(6), name, ...(await hashPin(code)), ver: 1, temp: true, at: new Date().toISOString() };
+      while (list.some((x) => x.id === a.id)) a.id = 'a' + digits(6);
+      await saveAdmins([...list, a]);
+      return json(req, { ok: true, code, admin: pub(a), admins: [...list, a].map(pub) });
+    }
+    if (route === 'admin_reset' || route === 'admin_remove' || route === 'admin_rename') {
+      const list = await admins(true), i = list.findIndex((x) => x.id === body.id);
+      if (i < 0) return json(req, { error: 'not_found', message: 'Admin not found.' }, 404);
+      if (route !== 'admin_rename' && list[i].id === me.id) return json(req, { error: 'self', message: route === 'admin_remove' ? 'You cannot remove yourself.' : 'Use Change PIN for your own PIN.' }, 400);
+      if (route === 'admin_rename') {
+        const name = cleanName(body.name);
+        if (!name) return json(req, { error: 'bad_name', message: 'Type a name.' }, 400);
+        if (list.some((x, j) => j !== i && x.name.toLowerCase() === name.toLowerCase())) return json(req, { error: 'bad_name', message: 'There is already an admin with this name.' }, 400);
+        list[i] = { ...list[i], name }; await saveAdmins(list);
+        return json(req, { ok: true, admins: list.map(pub) });
+      }
+      const id = list[i].id;
+      if (route === 'admin_remove') { list.splice(i, 1); await saveAdmins(list); await dropSubsOf(id); return json(req, { ok: true, admins: list.map(pub) }); }
+      const code = startCode();
+      list[i] = { ...list[i], ...(await hashPin(code)), ver: list[i].ver + 1, temp: true, at: new Date().toISOString() };
+      await saveAdmins(list); await dropSubsOf(id);
+      return json(req, { ok: true, code, admins: list.map(pub) });
     }
     if (route === 'sync') {
       const changes = Array.isArray(body.changes) ? body.changes.slice(0, 2000) : [];
@@ -279,7 +345,7 @@ export async function handle(req: Request): Promise<Response> {
     if (route === 'subscribe') {
       const s = body.sub;
       if (!s || typeof s.endpoint !== 'string' || !/^https:\/\//.test(s.endpoint) || !s.keys || !s.keys.p256dh || !s.keys.auth) return json(req, { error: 'bad_sub' }, 400);
-      await db.upsertSub({ endpoint: s.endpoint, sub: { endpoint: s.endpoint, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth } }, device: String(body.device || 'Phone').slice(0, 60), fails: 0, last_err: null });
+      await db.upsertSub({ endpoint: s.endpoint, sub: { endpoint: s.endpoint, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth }, admin: me.id }, device: (me.name + ' · ' + String(body.device || 'Phone')).slice(0, 80), fails: 0, last_err: null });
       return json(req, { ok: true });
     }
     if (route === 'unsubscribe') {
@@ -287,7 +353,8 @@ export async function handle(req: Request): Promise<Response> {
       return json(req, { ok: true });
     }
     if (route === 'status') {
-      return json(req, { ...(await rpc('vr_status', {})), vapid: (await secrets()).pub, server_time: new Date().toISOString(), offsets: OFFS_TXT });
+      const st = await rpc('vr_status', {});
+      return json(req, { ...st, me: { id: me.id, name: me.name }, admins: (await admins()).map(pub), vapid: (await secrets()).pub, server_time: new Date().toISOString(), offsets: OFFS_TXT });
     }
     if (route === 'test') {
       const rows = typeof body.endpoint === 'string' ? await db.sub(body.endpoint) : [];

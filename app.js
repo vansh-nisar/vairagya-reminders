@@ -15,7 +15,7 @@
   var VAPID_PUBLIC = '';  // the server sends its push key at login
   var OFFSETS = [15, 10, 5, 1];
   var K_TOKEN = 'vr_token', K_DIRTY = 'vr_dirty', K_DEL = 'vr_deleted', K_CURSOR = 'vr_cursor', K_SYNCAT = 'vr_synced_at';
-  var K_PUSHEP = 'vr_push_endpoint', K_PUSHAT = 'vr_push_at', K_LSENT = 'vr_local_sent', K_MIG = 'vr_migrated_v6', S_PIN = 'vr_pin_tmp', K_VAPID = 'vr_vapid', K_PINV = 'vr_pin_verifier', K_PINLEN = 'vr_pin_len';
+  var K_PUSHEP = 'vr_push_endpoint', K_PUSHAT = 'vr_push_at', K_LSENT = 'vr_local_sent', K_MIG = 'vr_migrated_v6', K_VAPID = 'vr_vapid', K_PINV = 'vr_pin_verifier', K_PINLEN = 'vr_pin_len', K_ME = 'vr_me';
   var TYPES = {
     'Site visit': { bg: '#FAD3DE', fg: '#6B2A3D' },
     'Meeting': { bg: '#DDD9F7', fg: '#3B3760' },
@@ -168,6 +168,9 @@
   }
 
   function pinLen() { return +localStorage.getItem(K_PINLEN) || 4; }
+  function me() { return jget(K_ME, null); }
+  function who() { return S.who || me(); }
+  function verifier() { var v = jget(K_PINV, null), m = who(); return v && m && v.admin === m.id ? v : null; }
   function dotsHtml(val, len) {
     var n = Math.max(len, val.length), d = '';
     for (var i = 0; i < n; i++) d += '<span class="dot' + (i < val.length ? ' on' : '') + '"></span>';
@@ -181,26 +184,47 @@
       return '<button type="button" class="key" data-act="' + act + '" data-k="' + k + '" aria-label="Digit ' + k + '"' + dis + '>' + k + '</button>';
     }).join('') + '</div>';
   }
+  function vWho() {
+    var list = S.whoList, setup = S.whoSetup, body;
+    if (!list && !S.whoErr) { loadWho(); body = '<p class="muted" style="margin-top:20px">Loading…</p>'; }
+    else if (S.whoErr && !list) body = '<p class="pinmsg" role="alert" style="margin-top:18px">' + esc(S.whoErr) + '</p><button type="button" class="btn small" style="margin-top:8px" data-act="whoRetry">Try again</button>';
+    else if (setup) body = '<p class="muted" style="margin-top:8px;font-size:14px;max-width:310px;line-height:1.5">First-time setup. Type your name, then the 8-digit setup code from the server.</p>' +
+      '<form class="form" id="setupForm" style="width:100%;max-width:330px;margin-top:16px;text-align:left" novalidate><label>Your name<input id="setupName" maxlength="30" autocomplete="name" placeholder="e.g. Ishan" value="' + esc(S.setupName || '') + '"></label>' +
+      '<button type="submit" class="btn" style="margin-top:12px">Next ' + I.arrow + '</button></form>';
+    else body = '<div style="display:flex;flex-direction:column;gap:10px;width:100%;max-width:330px;margin-top:18px">' + list.map(function (a) {
+        return '<button type="button" class="btn white" style="box-shadow:inset 0 0 0 1.5px #141414;justify-content:flex-start;padding:0 20px" data-act="pickAdmin" data-id="' + esc(a.id) + '">' + esc(a.name) + '</button>';
+      }).join('') + '</div><p class="muted" style="margin-top:14px;font-size:13px">Not in the list? Ask an admin to add you in Settings.</p>';
+    return '<main class="screen center" style="padding-top:calc(clamp(18px,6vh,56px) + env(safe-area-inset-top))">' + LOGO(64) +
+      '<h1 style="margin-top:clamp(12px,3vh,28px);font-size:clamp(23px,6.6vw,28px)">' + (setup ? 'Set up <span class="serif">admins</span>' : 'Who is <span class="serif">using</span> this phone?') + '</h1>' +
+      (S.pinMsg ? '<div class="pinmsg" role="alert">' + esc(S.pinMsg) + '</div>' : '') + body + '</main>';
+  }
+  function loadWho() {
+    if (!API) { S.whoList = []; return; }
+    if (S.whoBusy) return; S.whoBusy = true;
+    api('admins', {}).then(function (j) { S.whoList = j.admins || []; S.whoSetup = !!j.setup; S.whoErr = ''; }, function (e) { S.whoErr = 'Internet is needed the first time. ' + e.message; })
+      .then(function () { S.whoBusy = false; if (S.screen === 'who') render(); });
+  }
   function vPin() {
     var lockLeft = Math.max(0, (+localStorage.getItem(K_LOCKUNTIL) || 0) - Date.now());
     var msg = lockLeft ? 'Too many tries. Wait ' + Math.ceil(lockLeft / 1000) + ' s.' : (S.pinMsg || '');
-    var known = !!localStorage.getItem(K_PINV);
+    var known = !!verifier(), w = who(), setup = !!S.setupName;
     return '<main class="screen center" style="padding-top:calc(clamp(18px,6vh,56px) + env(safe-area-inset-top))">' +
       LOGO(64) +
-      '<h1 style="margin-top:clamp(12px,3vh,28px);font-size:clamp(23px,6.6vw,28px)">Enter your <span class="serif">PIN</span></h1>' +
-      '<p class="muted" style="margin-top:6px;font-size:14px">' + (known ? 'Only for the Vairagya Events office' : 'Type the PIN, then tap OK') + '</p>' +
-      dotsHtml(S.pin, known ? pinLen() : 4) +
+      '<h1 style="margin-top:clamp(12px,3vh,28px);font-size:clamp(23px,6.6vw,28px)">' + (setup ? 'Enter the <span class="serif">setup code</span>' : (w ? esc(w.name) + ', enter your <span class="serif">PIN</span>' : 'Enter your <span class="serif">PIN</span>')) + '</h1>' +
+      '<p class="muted" style="margin-top:6px;font-size:14px">' + (known ? 'Only for the Vairagya Events office' : setup ? '8 digits, then tap OK' : 'Your PIN or start code, then tap OK') + '</p>' +
+      dotsHtml(S.pin, known ? pinLen() : setup ? 8 : 6) +
       '<div class="pinmsg" id="pinmsg" role="alert">' + esc(msg) + '</div>' +
       keypad('key', !!lockLeft || S.pinBusy) +
-      '<p class="muted" style="margin-top:clamp(12px,3vh,26px);font-size:13px">Forgot the PIN? Ask the office admin.</p></main>';
+      (API ? '<button type="button" class="btn ghost" style="margin-top:clamp(8px,2vh,18px);font-size:14px;height:40px" data-act="switchAdmin">' + (setup ? 'Back' : 'Not ' + esc(w ? w.name : 'you') + '? Switch admin') + '</button>' : '') +
+      '<p class="muted" style="margin-top:4px;font-size:13px">Forgot your PIN? Another admin can give you a new start code.</p></main>';
   }
   function vSetPin() {
     var st = S.sp || (S.sp = { stage: S.curPin ? 'new' : 'cur', val: '', first: '', msg: '' });
     var heads = { cur: 'Enter your <span class="serif">current</span> PIN', 'new': 'Choose a <span class="serif">new</span> PIN', confirm: 'Type the new PIN <span class="serif">again</span>' };
-    var subs = { cur: 'To change the PIN, first enter the one you use now.', 'new': '6 to 8 digits. Every phone will use this new PIN.', confirm: 'To make sure there is no typing mistake.' };
+    var subs = { cur: 'To change your PIN, first enter the one you use now.', 'new': '6 to 8 digits. This PIN is only for you.', confirm: 'To make sure there is no typing mistake.' };
     return '<main class="screen center" style="padding-top:calc(clamp(18px,6vh,56px) + env(safe-area-inset-top))">' +
       LOGO(56) +
-      (S.forcePin ? '<p style="margin-top:14px;max-width:320px;font-size:14px;line-height:1.5;background:#FFF4D6;color:#5A4A14;border-radius:14px;padding:10px 14px">For safety, the old 4-digit PIN must be replaced with a new 6–8 digit PIN before using the app.</p>' : '') +
+      (S.forcePin ? '<p style="margin-top:14px;max-width:320px;font-size:14px;line-height:1.5;background:#FFF4D6;color:#5A4A14;border-radius:14px;padding:10px 14px">You signed in with a one-time code. Choose your own 6–8 digit PIN to continue.</p>' : '') +
       '<h1 style="margin-top:clamp(12px,3vh,22px);font-size:clamp(22px,6.2vw,27px)">' + heads[st.stage] + '</h1>' +
       '<p class="muted" style="margin-top:6px;font-size:14px;max-width:300px">' + subs[st.stage] + '</p>' +
       dotsHtml(st.val, st.stage === 'cur' ? pinLen() : (st.stage === 'confirm' ? st.first.length : 6)) +
@@ -363,6 +387,7 @@
       '<div style="display:flex;align-items:center;gap:10px;padding:10px 6px 4px"><div style="flex:1;min-width:0"><span class="lbl">LOCATION</span><span class="val">' + esc(/^https?:/i.test(r.location) ? mi.label : r.location) + '</span></div>' +
       '<a class="mini" style="background:#141414;color:#fff" href="' + esc(dirHref(r.location)) + '" target="_blank" rel="noopener">' + I.nav + ' Directions</a></div></div>'; }
     if (r.notes) rows += '<div class="info" style="display:block"><span class="lbl">NOTES</span><p style="margin-top:4px;font-size:15px;line-height:1.45;white-space:pre-wrap">' + esc(r.notes) + '</p></div>';
+    if (r.by) rows += '<p class="muted" style="font-size:13px;margin-top:6px">Added by ' + esc(r.by) + '</p>';
     return '<main class="screen">' +
       '<div class="top"><button type="button" class="icon-btn" data-act="back" aria-label="Back">' + I.back + '</button><strong style="font-size:15px">Reminder</strong><button type="button" class="icon-btn" data-act="edit" data-id="' + esc(r.id) + '" aria-label="Edit reminder">' + I.edit + '</button></div>' +
       '<section class="hero" style="background:' + ty.bg + '"><span class="tag" style="background:#fff;color:' + ty.fg + ';font-size:12px;padding:5px 11px">' + esc(r.type) + '</span>' +
@@ -423,13 +448,21 @@
         '<button type="button" class="btn small green" data-act="testServerLater">3. Test in 30 sec — then lock your phone</button>' : '') +
       '<p id="testMsg" role="status" style="font-size:13.5px;line-height:1.45;margin:2px 0 0;color:#24503A">' + esc(S.testMsg || '') + '</p></div>';
     var syncAt = +localStorage.getItem(K_SYNCAT) || 0, pend = Object.keys(jget(K_DIRTY, {})).length + Object.keys(jget(K_DEL, {})).length;
-    var syncCard = !API ? '' : '<div class="setting"><h3>Shared reminders</h3><p>Every phone that unlocks with the PIN sees the same reminders. Add or edit on one phone and it updates on the others.</p>' +
+    var syncCard = !API ? '' : '<div class="setting"><h3>Shared reminders</h3><p>All admins see the same reminders. Add or edit on one phone and it updates on every other phone.</p>' +
       row('Last synced', lastSyncErr ? false : syncAt ? true : null, lastSyncErr ? esc(lastSyncErr) : syncAt ? ago(syncAt) + (pend ? ' · ' + pend + ' change' + (pend === 1 ? '' : 's') + ' waiting to upload' : ' · all changes saved on the server') : 'Not yet.') +
       (srv ? row('On the server', true, srv.reminders + ' reminder' + (srv.reminders === 1 ? '' : 's') + ' · ' + srv.upcoming + ' upcoming') : '') +
       '<button type="button" class="btn small" style="margin-top:10px" data-act="syncNow">Sync now</button></div>';
     var devs = srv && srv.devices && srv.devices.length ? '<div class="setting"><h3>Phones getting alerts</h3>' + srv.devices.map(function (d) {
         return row(d.device || 'Phone', d.last_err ? false : true, d.last_err ? 'Last alert failed: ' + esc(d.last_err) : d.last_ok ? 'Last alert delivered ' + esc(ago(new Date(d.last_ok).getTime())) : 'Registered ' + esc(fmtShort(new Date(d.since))));
       }).join('') + '</div>' : '';
+    var m = me(), admCard = !API || !srv || !srv.admins ? '' : '<div class="setting"><h3>Admins</h3><p>Each admin unlocks with their own name and PIN. Everyone gets the alerts.</p>' +
+      srv.admins.map(function (a) {
+        var mine = m && a.id === m.id, b = function (act, label) { return '<button type="button" class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414;height:36px;padding:0 12px;font-size:13px" data-act="' + act + '" data-id="' + esc(a.id) + '" data-name="' + esc(a.name) + '">' + label + '</button>'; };
+        return row(a.name + (mine ? ' (you)' : ''), a.temp ? null : true, a.temp ? 'Has not signed in yet. Waiting to use the start code.' : 'Active.',
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">' + b('renameAdmin', 'Rename') + (mine ? '' : b('resetAdmin', 'New start code') + b('removeAdmin', 'Remove')) + '</div>');
+      }).join('') +
+      (S.adminMsg ? '<p role="status" style="font-size:14px;line-height:1.5;background:#FFF4D6;color:#5A4A14;border-radius:14px;padding:10px 14px;margin-top:10px">' + S.adminMsg + '</p>' : '') +
+      '<button type="button" class="btn small" style="margin-top:10px" data-act="addAdmin">+ Add admin</button></div>';
     var tips = '<p style="font-size:12.5px;color:#5A5A5A;line-height:1.5;margin-top:10px">' + (isIOS() ? 'iPhone: alerts work only from the Home Screen app (iOS 16.4+). Check Settings → Notifications → Reminders.' :
       'Android: if alerts come late, open phone Settings → Apps → Chrome → Battery → Unrestricted, and keep Chrome notifications on.') + '</p>';
     return '<main class="screen has-nav">' +
@@ -437,16 +470,16 @@
       '<h1 style="margin-top:18px">Settings</h1>' +
       '<div class="list" style="margin-top:14px">' +
         '<div class="setting"><h3>Notifications</h3>' + permRow + srvRow + regRow + schedRow + tests + tips + '</div>' +
-        syncCard + devs +
+        syncCard + admCard + devs +
         '<div class="setting"><h3>Backup</h3><p>' + (API ? 'Reminders are saved on the server and on this phone. You can still download a copy.' : 'Your reminders are saved only on this phone. Download a backup now and then.') + '</p>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn small" data-act="export">Download backup</button>' +
           '<label class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414;cursor:pointer">Restore backup<input type="file" id="importFile" accept="application/json,.json" class="sr"></label></div></div>' +
-        '<div class="setting"><h3>App</h3><p>' + (standalone() ? 'Installed on Home Screen.' : 'Running in the browser. Add it to your Home Screen for notifications.') + ' ' + data.length + ' reminder' + (data.length === 1 ? '' : 's') + ' on this phone.</p>' +
-          '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn small" data-act="lock">' + I.lock + ' Lock now</button>' + (API ? '<button type="button" class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414" data-act="changePin">Change PIN</button>' : '') + '</div></div>' +
+        '<div class="setting"><h3>App</h3><p>' + (m ? 'Signed in as <strong>' + esc(m.name) + '</strong>. ' : '') + (standalone() ? 'Installed on Home Screen.' : 'Running in the browser. Add it to your Home Screen for notifications.') + ' ' + data.length + ' reminder' + (data.length === 1 ? '' : 's') + ' on this phone.</p>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn small" data-act="lock">' + I.lock + ' Lock now</button>' + (API ? '<button type="button" class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414" data-act="changePin">Change my PIN</button><button type="button" class="btn small white" style="box-shadow:inset 0 0 0 1.5px #141414" data-act="switchAdmin">Sign out</button>' : '') + '</div></div>' +
       '</div>' + nav('settings') + '</main>';
   }
 
-  var VIEWS = { install: vInstall, pin: vPin, setpin: vSetPin, notify: vNotify, home: vHome, list: vList, form: vForm, detail: vDetail, settings: vSettings };
+  var VIEWS = { install: vInstall, who: vWho, pin: vPin, setpin: vSetPin, notify: vNotify, home: vHome, list: vList, form: vForm, detail: vDetail, settings: vSettings };
   function render() {
     app.innerHTML = VIEWS[S.screen](); if (S.screen === 'pin' && pinTimer == null) startPinTimer(); }
 
@@ -574,7 +607,7 @@
       if (changed) { save(); if (['home', 'list', 'detail'].indexOf(S.screen) >= 0) render(); }
     }).catch(function (e) {
       lastSyncErr = e.message;
-      if (e.code === 'auth') signedOut('Please enter the PIN again. It may have been changed.');
+      if (e.code === 'auth' || e.code === 'must_change_pin') signedOut('Please enter your PIN again.');
     }).then(function () {
       syncing = false;
       if (syncAgain) { syncAgain = false; syncSoon(300); }
@@ -631,10 +664,19 @@
   }
   function start() {
     if (!standalone() && !localStorage.getItem(K_SKIP)) { go('install'); return; }
-    if (!unlocked()) { S.pin = ''; go('pin'); return; }
+    if (!unlocked()) { lockNow(); return; }
     afterUnlock();
   }
-  function lockNow() { sessionStorage.removeItem(S_UNLOCK); S.pin = ''; go('pin'); }
+  function adminCall(path, payload, done) {
+    var tok = localStorage.getItem(K_TOKEN); if (!tok) { toast('Unlock again to connect to the server.'); return; }
+    payload.token = tok;
+    api(path, payload).then(function (j) { if (srv && j.admins) srv.admins = j.admins; done(j); render(); loadStatus(); }, function (e) { if (e.code === 'auth') signedOut('Please enter your PIN again.'); else toast(e.message); });
+  }
+  function lockNow() { sessionStorage.removeItem(S_UNLOCK); S.pin = ''; go(API && !who() && !S.setupName ? 'who' : 'pin'); }
+  function forgetMe(msg) {
+    ['vr_me', 'vr_token', 'vr_pin_verifier', 'vr_push_at'].forEach(function (k) { localStorage.removeItem(k); });
+    sessionStorage.removeItem(S_UNLOCK); S.who = null; S.setupName = ''; S.whoList = null; S.whoErr = ''; S.pin = ''; S.pinMsg = msg || ''; srv = null; go('who');
+  }
 
   // ---------- pin ----------
   var pinTimer = null;
@@ -655,10 +697,12 @@
   }
   function saveVerifier(pin) {
     var salt = b64uEnc(crypto.getRandomValues(new Uint8Array(16)));
-    return pinHash(pin, salt).then(function (h) { jset(K_PINV, { salt: salt, hash: h }); localStorage.setItem(K_PINLEN, String(pin.length)); });
+    var m = me();
+    return pinHash(pin, salt).then(function (h) { jset(K_PINV, { salt: salt, hash: h, admin: m && m.id }); localStorage.setItem(K_PINLEN, String(pin.length)); });
   }
   function storeLogin(j) {
     localStorage.setItem(K_TOKEN, j.token); if (j.vapid) localStorage.setItem(K_VAPID, j.vapid);
+    if (j.me) { if (!me() || me().id !== j.me.id) { localStorage.removeItem(K_PUSHAT); } jset(K_ME, j.me); S.who = null; S.setupName = ''; }
     if (j.pin_len) localStorage.setItem(K_PINLEN, String(j.pin_len));
   }
   function pinPress(k) {
@@ -668,23 +712,25 @@
     else if (k === 'ok') { pinSubmit(); return; }
     else if (S.pin.length < 8) S.pin += k;
     render();
-    if (localStorage.getItem(K_PINV) && S.pin.length === pinLen()) pinSubmit();
+    if (verifier() && S.pin.length === pinLen()) pinSubmit();
   }
   function pinSubmit() {
     var pin = S.pin, dots = document.getElementById('dots');
     if (pin.length < 4) { S.pinMsg = 'Enter your PIN.'; render(); return; }
-    var v = jget(K_PINV, null);
+    var v = verifier();
     (v ? pinHash(pin, v.salt).then(function (h) { return h === v.hash; }) : Promise.resolve(false)).then(function (ok) {
       if (ok) { pinResult(dots, true, false); return; }
       if (!API) { pinResult(dots, false); return; }
       S.pinBusy = true; S.pinMsg = 'Checking…'; render();
-      api('login', { pin: pin }).then(function (j) {
+      var w = who(), body = S.setupName ? { setup: true, name: S.setupName, pin: pin } : { admin: w && w.id, pin: pin };
+      api('login', body).then(function (j) {
         S.pinBusy = false; storeLogin(j);
-        return saveVerifier(pin).then(function () { pinResult(document.getElementById('dots'), true, !!j.must_change_pin); });
+        return (j.must_change_pin ? Promise.resolve() : saveVerifier(pin)).then(function () { pinResult(document.getElementById('dots'), true, !!j.must_change_pin); });
       }, function (e) {
         S.pinBusy = false;
         if (e.code === 'bad_pin') { pinResult(document.getElementById('dots'), false); return; }
-        S.pin = ''; S.pinMsg = (e.code === 'locked' || e.code === 'no_pin') ? e.message : (v ? 'Wrong PIN, or no internet to check a new PIN.' : 'The first unlock on this phone needs internet. ' + e.message);
+        if (e.code === 'no_admin' || e.code === 'setup_done') { forgetMe(e.message); return; }
+        S.pin = ''; S.pinMsg = e.code === 'locked' ? e.message : (v ? 'Wrong PIN, or no internet to check a new PIN.' : 'The first unlock on this phone needs internet. ' + e.message);
         render();
       });
     });
@@ -697,7 +743,7 @@
     var st = S.sp; if (!st || S.pinBusy) return;
     st.msg = '';
     if (k === 'del') { st.val = st.val.slice(0, -1); render(); return; }
-    if (k !== 'ok') { if (st.val.length < 8) st.val += k; render(); if (!(st.stage === 'cur' && st.val.length === pinLen() && localStorage.getItem(K_PINV)) && !(st.stage === 'confirm' && st.val.length === st.first.length)) return; }
+    if (k !== 'ok') { if (st.val.length < 8) st.val += k; render(); if (!(st.stage === 'cur' && st.val.length === pinLen() && verifier()) && !(st.stage === 'confirm' && st.val.length === st.first.length)) return; }
     if (st.stage === 'cur') {
       if (st.val.length < 4) { st.msg = 'Enter your current PIN.'; render(); return; }
       S.curPin = st.val; st.stage = 'new'; st.val = ''; render(); return;
@@ -714,7 +760,7 @@
       localStorage.setItem(K_TOKEN, j.token);
       return saveVerifier(np).then(function () {
         S.pinBusy = false; S.curPin = null; S.sp = null; var forced = S.forcePin; S.forcePin = false;
-        toast('New PIN saved. Use it on every phone from now on.');
+        toast('Your new PIN is saved.');
         if (forced) afterUnlock(); else go('settings');
         sync().then(function () { ensurePush(true); });
       });
@@ -726,18 +772,13 @@
       st.msg = e.message; render();
     });
   }
-  function sha256(txt) {
-    return crypto.subtle.digest('SHA-256', new TextEncoder().encode(txt)).then(function (b) {
-      return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
-    });
-  }
   function pinResult(dots, ok, mustChange) {
     {
       if (ok) {
         if (dots) dots.classList.add('ok'); fails = 0; S.pinMsg = '';
         sessionStorage.setItem(S_UNLOCK, '1');
         if (mustChange) { S.curPin = S.pin; S.forcePin = true; S.sp = null; }
-        sync().then(function () { ensurePush(); });
+        if (!mustChange) sync().then(function () { ensurePush(); });
         setTimeout(function () { S.pin = ''; if (mustChange) go('setpin'); else afterUnlock(); }, 300);
       } else {
         fails++; if (dots) dots.classList.add('bad');
@@ -785,6 +826,25 @@
     key: function (el) { pinPress(el.dataset.k); },
     skey: function (el) { setPinPress(el.dataset.k); },
     changePin: function () { S.curPin = null; S.forcePin = false; S.sp = null; go('setpin'); },
+    whoRetry: function () { S.whoErr = ''; S.whoList = null; render(); },
+    pickAdmin: function (el) { S.who = { id: el.dataset.id, name: el.textContent }; S.setupName = ''; S.pin = ''; S.pinMsg = ''; go('pin'); },
+    switchAdmin: function () { if (S.setupName) { S.setupName = ''; go('who'); return; } if (me() && !confirm('Sign out ' + me().name + ' on this phone?')) return; forgetMe(''); },
+    addAdmin: function () {
+      var name = (prompt('Name of the new admin') || '').trim(); if (!name) return;
+      adminCall('admin_add', { name: name }, function (j) { S.adminMsg = 'Start code for <strong>' + esc(j.admin.name) + '</strong>: <strong style="font-size:18px;letter-spacing:2px">' + esc(j.code) + '</strong><br>On their phone: open the app, tap their name, type this code, then choose their own PIN. The code works once.'; });
+    },
+    renameAdmin: function (el) {
+      var name = (prompt('New name', el.dataset.name) || '').trim(); if (!name || name === el.dataset.name) return;
+      adminCall('admin_rename', { id: el.dataset.id, name: name }, function () { var m = me(); if (m && m.id === el.dataset.id) { m.name = name; jset(K_ME, m); } S.adminMsg = ''; });
+    },
+    resetAdmin: function (el) {
+      if (!confirm('Give ' + el.dataset.name + ' a new start code? Their old PIN stops working and their phones are signed out.')) return;
+      adminCall('admin_reset', { id: el.dataset.id }, function (j) { S.adminMsg = 'New start code for <strong>' + esc(el.dataset.name) + '</strong>: <strong style="font-size:18px;letter-spacing:2px">' + esc(j.code) + '</strong><br>They tap their name, type this code, then choose a new PIN.'; });
+    },
+    removeAdmin: function (el) {
+      if (!confirm('Remove ' + el.dataset.name + '? They will be signed out and stop getting alerts.')) return;
+      adminCall('admin_remove', { id: el.dataset.id }, function () { S.adminMsg = esc(el.dataset.name) + ' was removed.'; });
+    },
     allowNotif: function () { requestNotif(S.screen === 'notify'); },
     skipNotif: function () { setNotifAsked(); var t = S.id; if (t && byId(t)) go('detail', { id: t }); else go('home'); },
     home: function () { go('home'); },
@@ -852,6 +912,11 @@
   });
 
   app.addEventListener('submit', function (e) {
+    if (e.target.id === 'setupForm') {
+      e.preventDefault(); var n = (document.getElementById('setupName').value || '').replace(/\s+/g, ' ').trim();
+      if (!n) { S.pinMsg = 'Type your name.'; render(); return; }
+      S.setupName = n.slice(0, 30); S.pin = ''; S.pinMsg = ''; go('pin'); return;
+    }
     if (e.target.id !== 'rform') return;
     e.preventDefault();
     var f = e.target.elements, err = document.getElementById('formErr');
@@ -863,7 +928,7 @@
       err.textContent = 'Please fill in the event title, date and time.'; f[missing[0]].focus(); return;
     }
     var existing = S.edit ? byId(S.edit) : null;
-    var r = existing || { id: uid(), createdAt: Date.now(), done: false };
+    var r = existing || { id: uid(), createdAt: Date.now(), done: false, by: me() ? me().name : '' };
     var timingChanged = !existing || existing.date !== v('date') || existing.time !== v('time') || existing.remind !== +v('remind');
     r.title = v('title'); r.client = v('client'); r.phone = v('phone'); r.location = v('location');
     r.date = v('date'); r.time = v('time'); r.type = TYPES[v('type')] ? v('type') : 'Event'; r.remind = +v('remind') || 0; r.notes = v('notes');
